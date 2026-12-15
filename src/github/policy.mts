@@ -30,6 +30,15 @@ export const DEFAULT_REVIEW_RULES: ReviewRules = {
   adminBypass: "always",
 };
 
+/** Who may open pull requests or issues: everyone, or collaborators only. */
+export type ContributorAccess = "all" | "collaborators";
+
+/** Who may open issues, or `off` when the repository has no issues. */
+export type IssueAccess = ContributorAccess | "off";
+
+/** GitHub's value for who may open pull requests or issues, as REST names it. */
+export type CreationPolicy = "all" | "collaborators_only";
+
 export interface SetupArguments {
   mode: SetupMode;
   dryRun: boolean;
@@ -49,6 +58,15 @@ export interface SetupArguments {
   adminBypass?: Exclude<AdminBypass, "exempt"> | undefined;
   /** Whether code owners must review; undefined keeps what main has. */
   codeOwnerReview?: boolean | undefined;
+  /** Who may open pull requests; undefined keeps what GitHub has. */
+  pullRequests?: ContributorAccess | undefined;
+  /** Who may open issues, or `off` for none; undefined keeps what GitHub has. */
+  issues?: IssueAccess | undefined;
+  /**
+   * How many pull requests each user without write access may keep open, or
+   * `off` for no cap; undefined keeps what GitHub has.
+   */
+  maxOpenPullRequests?: number | "off" | undefined;
 }
 
 export interface ObjectDiff {
@@ -64,7 +82,8 @@ export interface RepositoryMetadata {
 
 export interface RepositorySettings extends RepositoryMetadata {
   default_branch: string;
-  has_issues: boolean;
+  has_issues?: boolean;
+  pull_request_creation_policy?: CreationPolicy;
   has_projects: boolean;
   has_wiki: boolean;
   has_discussions: boolean;
@@ -78,6 +97,39 @@ export interface RepositorySettings extends RepositoryMetadata {
   merge_commit_message: string;
   squash_merge_commit_title: string;
   squash_merge_commit_message: string;
+}
+
+/**
+ * The cap on open pull requests per user without write access, as GitHub has
+ * it. `include_drafts` stays as GitHub has it.
+ */
+export interface PullRequestLimitState {
+  enabled: boolean;
+  max_open_pull_requests: number;
+  include_drafts: boolean;
+}
+
+/**
+ * Who may open issues, as GraphQL holds it: REST ignores the issue creation
+ * policy. `id` is the repository's node id, which the update needs; `policy`
+ * is lowercased as REST names the pull request policy (`all`,
+ * `collaborators_only`), and undefined when GitHub reports none.
+ */
+export interface IssueCreationState {
+  id: string;
+  policy: string | undefined;
+}
+
+/** Who may open issues, as GitHub has it and as setup sets it. */
+export interface IssueCreationPlan {
+  state: IssueCreationState;
+  policy: CreationPolicy;
+}
+
+/** The cap on open pull requests per user without write access, as setup sets it. */
+export interface PullRequestLimitSettings {
+  enabled: boolean;
+  max_open_pull_requests?: number;
 }
 
 export interface ActionsPermissionsSettings {
@@ -318,6 +370,13 @@ const ADMIN_ROLE_ID = 5;
  * protection takes up to 6, rulesets up to 10.
  */
 export const MAX_REQUIRED_APPROVALS = 6;
+/** The highest cap on open pull requests per user that GitHub takes. */
+export const MAX_OPEN_PULL_REQUESTS = 1000;
+
+const CREATION_POLICIES: Record<ContributorAccess, CreationPolicy> = {
+  all: "all",
+  collaborators: "collaborators_only",
+};
 
 // The deploy key the release workflow pushes the version bump to
 // main with, and the repository secret that holds its private half.
@@ -366,6 +425,9 @@ export function parseArguments(argv: string[]): SetupArguments {
     requiredApprovals: undefined,
     adminBypass: undefined,
     codeOwnerReview: undefined,
+    pullRequests: undefined,
+    issues: undefined,
+    maxOpenPullRequests: undefined,
   };
   const setupOnlyOptions = new Set<string>();
   const values = [...argv];
@@ -401,6 +463,17 @@ export function parseArguments(argv: string[]): SetupArguments {
       setupOnlyOptions.add(value);
     } else if (value === "--code-owner-review") {
       args.codeOwnerReview = parseOnOff(requireValue(value, values));
+      setupOnlyOptions.add(value);
+    } else if (value === "--pull-requests") {
+      args.pullRequests = parsePullRequests(requireValue(value, values));
+      setupOnlyOptions.add(value);
+    } else if (value === "--issues") {
+      args.issues = parseIssues(requireValue(value, values));
+      setupOnlyOptions.add(value);
+    } else if (value === "--max-open-pull-requests") {
+      args.maxOpenPullRequests = parseMaxOpenPullRequests(
+        requireValue(value, values),
+      );
       setupOnlyOptions.add(value);
     } else {
       throw new UsageError(`Unknown argument: ${value}`);
@@ -457,6 +530,29 @@ function parseAdminBypass(value: string): Exclude<AdminBypass, "exempt"> {
     return value;
   }
   throw new UsageError("--admin-bypass takes always, pull-request or never.");
+}
+
+function parsePullRequests(value: string): ContributorAccess {
+  if (value === "all" || value === "collaborators") return value;
+  throw new UsageError("--pull-requests takes all or collaborators.");
+}
+
+function parseIssues(value: string): IssueAccess {
+  if (value === "all" || value === "collaborators" || value === "off") {
+    return value;
+  }
+  throw new UsageError("--issues takes all, collaborators or off.");
+}
+
+function parseMaxOpenPullRequests(value: string): number | "off" {
+  if (value === "off") return value;
+  const limit = /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!(limit >= 1 && limit <= MAX_OPEN_PULL_REQUESTS)) {
+    throw new UsageError(
+      `--max-open-pull-requests takes a whole number from 1 to ${MAX_OPEN_PULL_REQUESTS}, or off.`,
+    );
+  }
+  return limit;
 }
 
 function parseOnOff(value: string): boolean {
@@ -654,10 +750,18 @@ export function planMainProtection(
 
 export function buildRepositorySettings(
   metadata: RepositoryMetadata = {},
+  {
+    pullRequests,
+    issues,
+  }: Pick<SetupArguments, "pullRequests" | "issues"> = {},
 ): RepositorySettings {
   return {
     default_branch: "main",
-    has_issues: true,
+    // Options left out are not sent, so the repository keeps what it has.
+    ...(issues && { has_issues: issues !== "off" }),
+    ...(pullRequests && {
+      pull_request_creation_policy: CREATION_POLICIES[pullRequests],
+    }),
     has_projects: true,
     has_wiki: false,
     has_discussions: false,
@@ -675,6 +779,43 @@ export function buildRepositorySettings(
     squash_merge_commit_message: "COMMIT_MESSAGES",
     ...metadata,
   };
+}
+
+/**
+ * The policy for who may open issues. `off` and undefined give none: GitHub
+ * keeps the policy while issues are off, so setup leaves it.
+ */
+export function buildIssueCreationPolicy(
+  issues: IssueAccess | undefined,
+): CreationPolicy | undefined {
+  return issues && issues !== "off" ? CREATION_POLICIES[issues] : undefined;
+}
+
+/**
+ * The repository settings the plan shows: those setup sends, plus who may open
+ * issues when `--issues` sets it.
+ */
+export function planRepositorySettings(
+  state: object,
+  settings: RepositorySettings,
+  issue?: IssueCreationPlan,
+): ObjectDiff[] {
+  return diffObject(
+    { ...state, issue_creation_policy: issue?.state.policy },
+    {
+      ...settings,
+      ...(issue && { issue_creation_policy: issue.policy }),
+    },
+  );
+}
+
+/** The cap on open pull requests per user without write access. */
+export function buildPullRequestLimit(
+  maxOpenPullRequests: number | "off",
+): PullRequestLimitSettings {
+  return maxOpenPullRequests === "off"
+    ? { enabled: false }
+    : { enabled: true, max_open_pull_requests: maxOpenPullRequests };
 }
 
 /**
