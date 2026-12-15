@@ -1,9 +1,16 @@
 import {
   buildBranchProtection,
   buildMainRuleset,
+  MAX_REQUIRED_APPROVALS,
   REPOSITORY_RULESET_NAME,
 } from "./policy.mts";
-import type { BranchProtectionInput, SetupArguments } from "./policy.mts";
+import type {
+  BranchProtectionInput,
+  MainProtection,
+  ReviewRules,
+  RulesetState,
+  SetupArguments,
+} from "./policy.mts";
 import { api, CommandError, runCommand } from "./gh.mts";
 import type { ApiRequest } from "./gh.mts";
 
@@ -46,6 +53,9 @@ interface RulesetResponse {
   name: string;
   source_type?: string;
 }
+
+const rulesetsEndpoint = (repository: string): string =>
+  `/repos/${repository}/rulesets?includes_parents=false&targets=branch`;
 
 const delay = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -174,10 +184,12 @@ function applyBranchProtection(
   repository: string,
   integrationId: number,
   requiredCheck: string,
+  review: ReviewRules,
+  request: ApiRequest = api,
 ): void {
   let current: BranchProtectionInput = {};
   try {
-    current = api<BranchProtectionInput>(
+    current = request<BranchProtectionInput>(
       "GET",
       `/repos/${repository}/branches/main/protection`,
     )!;
@@ -185,10 +197,10 @@ function applyBranchProtection(
     if (!(error instanceof CommandError) || error.httpStatus !== 404)
       throw error;
   }
-  api(
+  request(
     "PUT",
     `/repos/${repository}/branches/main/protection`,
-    buildBranchProtection(current, integrationId, requiredCheck),
+    buildBranchProtection(current, integrationId, requiredCheck, review),
   );
 }
 
@@ -204,35 +216,57 @@ function isRulesetUnavailable(error: unknown): boolean {
 }
 
 /**
- * Explain why main cannot be protected, or return undefined when it can.
+ * Read how main can be protected, before anything changes: by the
+ * repository's own `Protect main` ruleset (read by its id, as the list carries
+ * no rules), by classic branch protection where rulesets are unavailable, or
+ * not at all.
  *
  * GitHub answers 403 to reading both rulesets and classic branch protection of
  * a private repository whose owner's plan offers neither, and its message says
- * how to get them. Read before anything changes, so setup can leave out main
- * protection and the CI run that finds its required check.
+ * how to get them. Setup then leaves out main protection and the CI run that
+ * finds its required check.
  */
-export function mainProtectionUnavailable(
+export function readMainProtection(
   repository: string,
   visibility: unknown,
   request: ApiRequest = api,
-): string | undefined {
+): MainProtection {
   let rulesetsRefused = false;
+  let rulesets: RulesetResponse[] | undefined;
   try {
-    request(
-      "GET",
-      `/repos/${repository}/rulesets?includes_parents=false&targets=branch`,
-    );
-    return undefined;
+    rulesets = request<RulesetResponse[]>("GET", rulesetsEndpoint(repository))!;
   } catch (error) {
     if (!isRulesetUnavailable(error)) throw error;
     rulesetsRefused = error instanceof CommandError && error.httpStatus === 403;
   }
+  // Only a failure of the list leads to classic protection; once the list
+  // is read, an error reading the ruleset itself stops setup.
+  if (rulesets) {
+    const found = rulesets.find(
+      (ruleset) =>
+        ruleset.name === REPOSITORY_RULESET_NAME &&
+        ruleset.source_type === "Repository",
+    );
+    if (!found) return { kind: "ruleset", ruleset: undefined };
+    return {
+      kind: "ruleset",
+      ruleset: request<RulesetState>(
+        "GET",
+        `/repos/${repository}/rulesets/${found.id}`,
+      ),
+    };
+  }
   try {
-    request("GET", `/repos/${repository}/branches/main/protection`);
-    return undefined;
+    return {
+      kind: "classic",
+      protection: request<BranchProtectionInput>(
+        "GET",
+        `/repos/${repository}/branches/main/protection`,
+      ),
+    };
   } catch (error) {
     if (error instanceof CommandError && error.httpStatus === 404) {
-      return undefined;
+      return { kind: "classic", protection: undefined };
     }
     // Only a 403 to both reads is the plan's limit; any other pair of
     // answers is an error setup does not know how to get past.
@@ -242,10 +276,12 @@ export function mainProtectionUnavailable(
       error.httpStatus === 403 &&
       visibility !== "public"
     ) {
-      return (
-        error.apiMessage ||
-        "GitHub refused both rulesets and branch protection for this repository (HTTP 403)."
-      );
+      return {
+        kind: "unavailable",
+        reason:
+          error.apiMessage ||
+          "GitHub refused both rulesets and branch protection for this repository (HTTP 403).",
+      };
     }
     throw error;
   }
@@ -254,17 +290,39 @@ export function mainProtectionUnavailable(
 export function applyMainProtection(
   repository: string,
   integrationId: number,
-  requiredCheck: string,
-  releaseKey: boolean,
+  {
+    requiredCheck,
+    releaseKey,
+    review,
+    protection,
+  }: {
+    requiredCheck: string;
+    releaseKey: boolean;
+    review: ReviewRules;
+    protection: Exclude<MainProtection, { kind: "unavailable" }>;
+  },
+  request: ApiRequest = api,
 ): void {
+  if (protection.kind === "classic") {
+    applyBranchProtection(
+      repository,
+      integrationId,
+      requiredCheck,
+      review,
+      request,
+    );
+    return;
+  }
   const desired = buildMainRuleset(integrationId, {
     requiredCheck,
     releaseKey,
+    review,
+    current: protection.ruleset,
   });
   try {
-    const rulesets = api<RulesetResponse[]>(
+    const rulesets = request<RulesetResponse[]>(
       "GET",
-      `/repos/${repository}/rulesets?includes_parents=false&targets=branch`,
+      rulesetsEndpoint(repository),
     )!;
     const current = rulesets.find(
       (ruleset) =>
@@ -272,16 +330,29 @@ export function applyMainProtection(
         ruleset.source_type === "Repository",
     );
     if (current) {
-      api("PUT", `/repos/${repository}/rulesets/${current.id}`, desired);
+      request("PUT", `/repos/${repository}/rulesets/${current.id}`, desired);
     } else {
-      api("POST", `/repos/${repository}/rulesets`, desired);
+      request("POST", `/repos/${repository}/rulesets`, desired);
     }
     console.log(`Applied ruleset: ${REPOSITORY_RULESET_NAME}`);
   } catch (error) {
     if (!isRulesetUnavailable(error)) throw error;
+    // An inherited ruleset value can exceed what classic protection takes.
+    if (review.requiredApprovals > MAX_REQUIRED_APPROVALS) {
+      throw new Error(
+        `The ${REPOSITORY_RULESET_NAME} ruleset could not be written, and classic branch protection takes at most ${MAX_REQUIRED_APPROVALS} required approvals, not ${review.requiredApprovals}; main was left as it was.`,
+        { cause: error },
+      );
+    }
     console.warn(
       "Rulesets are unavailable; applying classic branch protection.",
     );
-    applyBranchProtection(repository, integrationId, requiredCheck);
+    applyBranchProtection(
+      repository,
+      integrationId,
+      requiredCheck,
+      review,
+      request,
+    );
   }
 }

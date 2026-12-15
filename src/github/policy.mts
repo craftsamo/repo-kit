@@ -5,6 +5,31 @@ import { UsageError } from "../errors.mts";
 
 export type SetupMode = "setup" | "secrets";
 
+/**
+ * How far administrators get past the rules of main:
+ * - `always`: push directly and merge past the rules;
+ * - `pull-request`: no direct push, but a pull request may be merged past the
+ *   rules, and GitHub records it;
+ * - `never`: administrators follow the rules like everyone else;
+ * - `exempt`: the rules do not run for them and nothing is recorded. Setup
+ *   only keeps it where main already has it; no option chooses it.
+ */
+export type AdminBypass = "always" | "pull-request" | "never" | "exempt";
+
+/** The review rules of main that setup's options choose. */
+export interface ReviewRules {
+  requiredApprovals: number;
+  codeOwnerReview: boolean;
+  adminBypass: AdminBypass;
+}
+
+/** The review rules of a new main ruleset. */
+export const DEFAULT_REVIEW_RULES: ReviewRules = {
+  requiredApprovals: 0,
+  codeOwnerReview: false,
+  adminBypass: "always",
+};
+
 export interface SetupArguments {
   mode: SetupMode;
   dryRun: boolean;
@@ -18,6 +43,12 @@ export interface SetupArguments {
   // runs it, for a repository whose CI uses other names.
   requiredCheck: string;
   ciWorkflow: string;
+  /** Approvals a pull request into main needs; undefined keeps what main has. */
+  requiredApprovals?: number | undefined;
+  /** How far administrators get past the rules; undefined keeps what main has. */
+  adminBypass?: Exclude<AdminBypass, "exempt"> | undefined;
+  /** Whether code owners must review; undefined keeps what main has. */
+  codeOwnerReview?: boolean | undefined;
 }
 
 export interface ObjectDiff {
@@ -221,6 +252,20 @@ export interface RulesetStatusCheck {
   integration_id?: number;
 }
 
+/** The parts of a ruleset that `GET /repos/{repo}/rulesets/{id}` returns and setup reads. */
+export interface RulesetState {
+  id: number;
+  bypass_actors?: Array<{
+    actor_id: number | null;
+    actor_type: string;
+    bypass_mode: string;
+  }>;
+  rules?: Array<{
+    type: string;
+    parameters?: Record<string, unknown> | null;
+  }>;
+}
+
 export interface RulesetInput {
   name: string;
   target: "branch";
@@ -228,7 +273,7 @@ export interface RulesetInput {
   bypass_actors: Array<{
     actor_id: number | null;
     actor_type: "RepositoryRole" | "DeployKey";
-    bypass_mode: "always";
+    bypass_mode: "always" | "pull_request" | "exempt";
   }>;
   conditions: {
     ref_name: {
@@ -248,6 +293,8 @@ export interface RulesetInput {
           require_last_push_approval: boolean;
           required_approving_review_count: number;
           required_review_thread_resolution: boolean;
+          // Parameters setup does not choose, sent back as main has them.
+          [key: string]: unknown;
         };
       }
     | {
@@ -264,6 +311,13 @@ export interface RulesetInput {
 const REPOSITORY_RULESET_NAME = "Protect main";
 const REQUIRED_CHECK = "Required checks";
 const CI_WORKFLOW = "tests.yml";
+/** The id of the repository admin role among the ruleset's bypass actors. */
+const ADMIN_ROLE_ID = 5;
+/**
+ * The most approvals `--required-approvals` asks for: classic branch
+ * protection takes up to 6, rulesets up to 10.
+ */
+export const MAX_REQUIRED_APPROVALS = 6;
 
 // The deploy key the release workflow pushes the version bump to
 // main with, and the repository secret that holds its private half.
@@ -309,8 +363,11 @@ export function parseArguments(argv: string[]): SetupArguments {
     secretName: undefined,
     requiredCheck: REQUIRED_CHECK,
     ciWorkflow: CI_WORKFLOW,
+    requiredApprovals: undefined,
+    adminBypass: undefined,
+    codeOwnerReview: undefined,
   };
-  const ciOptions = new Set<string>();
+  const setupOnlyOptions = new Set<string>();
   const values = [...argv];
 
   if (values[0] === "secrets") {
@@ -332,10 +389,19 @@ export function parseArguments(argv: string[]): SetupArguments {
       args.secretName = requireValue(value, values);
     } else if (value === "--required-check") {
       args.requiredCheck = requireValue(value, values);
-      ciOptions.add(value);
+      setupOnlyOptions.add(value);
     } else if (value === "--ci-workflow") {
       args.ciWorkflow = requireValue(value, values);
-      ciOptions.add(value);
+      setupOnlyOptions.add(value);
+    } else if (value === "--required-approvals") {
+      args.requiredApprovals = parseApprovals(requireValue(value, values));
+      setupOnlyOptions.add(value);
+    } else if (value === "--admin-bypass") {
+      args.adminBypass = parseAdminBypass(requireValue(value, values));
+      setupOnlyOptions.add(value);
+    } else if (value === "--code-owner-review") {
+      args.codeOwnerReview = parseOnOff(requireValue(value, values));
+      setupOnlyOptions.add(value);
     } else {
       throw new UsageError(`Unknown argument: ${value}`);
     }
@@ -356,9 +422,9 @@ export function parseArguments(argv: string[]): SetupArguments {
   if (args.mode === "secrets" && args.defaults) {
     throw new UsageError("Secrets cannot be configured with --defaults.");
   }
-  if (args.mode === "secrets" && ciOptions.size > 0) {
+  if (args.mode === "secrets" && setupOnlyOptions.size > 0) {
     throw new UsageError(
-      `${[...ciOptions].join(", ")} cannot be used with the secrets subcommand.`,
+      `${[...setupOnlyOptions].join(", ")} cannot be used with the secrets subcommand.`,
     );
   }
   if ((args.scope || args.environment) && !args.secretName) {
@@ -374,6 +440,216 @@ function requireValue(flag: string, values: string[]): string {
     throw new UsageError(`${flag} requires a value.`);
   }
   return value;
+}
+
+function parseApprovals(value: string): number {
+  const approvals = /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!(approvals <= MAX_REQUIRED_APPROVALS)) {
+    throw new UsageError(
+      `--required-approvals takes a whole number from 0 to ${MAX_REQUIRED_APPROVALS}.`,
+    );
+  }
+  return approvals;
+}
+
+function parseAdminBypass(value: string): Exclude<AdminBypass, "exempt"> {
+  if (value === "always" || value === "pull-request" || value === "never") {
+    return value;
+  }
+  throw new UsageError("--admin-bypass takes always, pull-request or never.");
+}
+
+function parseOnOff(value: string): boolean {
+  if (value === "on") return true;
+  if (value === "off") return false;
+  throw new UsageError("--code-owner-review takes on or off.");
+}
+
+/**
+ * The review rules of the repository's main ruleset, or the defaults of a new
+ * one when there is none.
+ */
+export function reviewRulesOf(ruleset: RulesetState | undefined): ReviewRules {
+  if (!ruleset) return { ...DEFAULT_REVIEW_RULES };
+  const parameters = pullRequestParameters(ruleset);
+  const approvals = parameters.required_approving_review_count;
+  const admin = ruleset.bypass_actors?.find(
+    (actor) =>
+      actor.actor_type === "RepositoryRole" && actor.actor_id === ADMIN_ROLE_ID,
+  );
+  let adminBypass: AdminBypass = "never";
+  if (admin) {
+    adminBypass =
+      admin.bypass_mode === "pull_request"
+        ? "pull-request"
+        : admin.bypass_mode === "exempt"
+          ? "exempt"
+          : "always";
+  }
+  return {
+    requiredApprovals: typeof approvals === "number" ? approvals : 0,
+    codeOwnerReview: parameters.require_code_owner_review === true,
+    adminBypass,
+  };
+}
+
+function pullRequestParameters(
+  ruleset: RulesetState | undefined,
+): Record<string, unknown> {
+  return (
+    ruleset?.rules?.find((rule) => rule.type === "pull_request")?.parameters ??
+    {}
+  );
+}
+
+/** Each review option setup was given, else the current value. */
+export function resolveReviewRules(
+  args: SetupArguments,
+  current: ReviewRules,
+): ReviewRules {
+  return {
+    requiredApprovals: args.requiredApprovals ?? current.requiredApprovals,
+    codeOwnerReview: args.codeOwnerReview ?? current.codeOwnerReview,
+    adminBypass: args.adminBypass ?? current.adminBypass,
+  };
+}
+
+/** The review rules as the plan prints them. */
+export function describeReviewRules(rules: ReviewRules) {
+  return {
+    required_approving_review_count: rules.requiredApprovals,
+    require_last_push_approval: rules.requiredApprovals >= 1,
+    require_code_owner_review: rules.codeOwnerReview,
+    admin_bypass: rules.adminBypass,
+  };
+}
+
+/**
+ * The review rules a main ruleset holds, as the plan prints them. Its last
+ * push approval is read as it is, since a change on GitHub may have set it
+ * apart from the approvals. A ruleset without a pull request rule shows them
+ * as unset, since setup adds the rule back.
+ */
+export function describeMainRuleset(ruleset: RulesetState) {
+  const described = describeReviewRules(reviewRulesOf(ruleset));
+  if (!ruleset.rules?.some((rule) => rule.type === "pull_request")) {
+    return {
+      ...described,
+      required_approving_review_count: undefined,
+      require_last_push_approval: undefined,
+      require_code_owner_review: undefined,
+    };
+  }
+  return {
+    ...described,
+    require_last_push_approval:
+      pullRequestParameters(ruleset).require_last_push_approval === true,
+  };
+}
+
+/**
+ * How main can be protected. A ruleset with no value means the repository has
+ * no `Protect main` ruleset yet; classic protection with no value means main
+ * has none yet; `unavailable` holds the reason GitHub offers neither.
+ */
+export type MainProtection =
+  | { kind: "ruleset"; ruleset: RulesetState | undefined }
+  | { kind: "classic"; protection: BranchProtectionInput | undefined }
+  | { kind: "unavailable"; reason: string };
+
+/** The review rules of classic branch protection, as the plan prints them. */
+export function describeBranchProtection(protection: BranchProtectionOutput) {
+  return {
+    required_approving_review_count:
+      protection.required_pull_request_reviews.required_approving_review_count,
+    require_last_push_approval:
+      protection.required_pull_request_reviews.require_last_push_approval,
+    require_code_owner_review:
+      protection.required_pull_request_reviews.require_code_owner_reviews,
+    admin_bypass: protection.enforce_admins ? "never" : "always",
+  };
+}
+
+/**
+ * Main protection as setup will apply it: what the plan prints, and what its
+ * notes depend on. `notes` are the lines the plan prints under it, and
+ * `codeOwnerReview`: code owners must approve.
+ */
+export interface MainProtectionPlan {
+  title: string;
+  changes: ObjectDiff[];
+  notes: string[];
+  codeOwnerReview: boolean;
+}
+
+const ADMINS_HELD_NOTE =
+  "Administrators cannot push to main, so release publish and release sync from a checkout will fail;";
+
+/** Plan main protection from what GitHub holds and the review rules chosen. */
+export function planMainProtection(
+  protection: Exclude<MainProtection, { kind: "unavailable" }>,
+  review: ReviewRules,
+  { requiredCheck, releaseKey }: { requiredCheck: string; releaseKey: boolean },
+): MainProtectionPlan {
+  if (protection.kind === "ruleset") {
+    const adminsHeld =
+      review.adminBypass === "pull-request" || review.adminBypass === "never";
+    return {
+      title: `Main protection: ${REPOSITORY_RULESET_NAME}`,
+      changes: diffObject(
+        protection.ruleset && describeMainRuleset(protection.ruleset),
+        describeReviewRules(review),
+      ),
+      notes: adminsHeld
+        ? [
+            releaseKey
+              ? `${ADMINS_HELD_NOTE} publish with the release workflow, whose deploy key may still push.`
+              : `${ADMINS_HELD_NOTE} publish with the release workflow, whose deploy key setup creates once a workflow reads ${RELEASE_KEY_SECRET}.`,
+          ]
+        : [],
+      codeOwnerReview: review.codeOwnerReview,
+    };
+  }
+  const effective = buildBranchProtection(
+    protection.protection ?? {},
+    0,
+    requiredCheck,
+    review,
+  );
+  const current = protection.protection;
+  const reviews = current?.required_pull_request_reviews;
+  const described = current
+    ? describeBranchProtection(buildBranchProtection(current, 0, requiredCheck))
+    : undefined;
+  const notes: string[] = [];
+  if (review.adminBypass === "pull-request") {
+    notes.push(
+      "Classic branch protection has no bypass through pull requests, so administrators are held to the rules.",
+    );
+  }
+  if (effective.enforce_admins) {
+    notes.push(
+      `${ADMINS_HELD_NOTE} classic branch protection has no bypass setup can give the release workflow's deploy key either.`,
+    );
+  }
+  return {
+    title:
+      "Main protection: classic branch protection (rulesets are unavailable)",
+    changes: diffObject(
+      described && !reviews
+        ? {
+            ...described,
+            required_approving_review_count: undefined,
+            require_last_push_approval: undefined,
+            require_code_owner_review: undefined,
+          }
+        : described,
+      describeBranchProtection(effective),
+    ),
+    notes,
+    codeOwnerReview:
+      effective.required_pull_request_reviews.require_code_owner_reviews,
+  };
 }
 
 export function buildRepositorySettings(
@@ -500,23 +776,40 @@ export function buildPrivateVulnerabilityReporting(
   return visibility === "public" ? { enabled: true } : undefined;
 }
 
+const RULESET_BYPASS_MODES = {
+  always: "always",
+  "pull-request": "pull_request",
+  exempt: "exempt",
+} as const;
+
 export function buildMainRuleset(
   integrationId: number,
   {
     requiredCheck = REQUIRED_CHECK,
     releaseKey = false,
-  }: { requiredCheck?: string; releaseKey?: boolean } = {},
+    review = DEFAULT_REVIEW_RULES,
+    current,
+  }: {
+    requiredCheck?: string;
+    releaseKey?: boolean;
+    review?: ReviewRules;
+    current?: RulesetState | undefined;
+  } = {},
 ): RulesetInput {
   return {
     name: REPOSITORY_RULESET_NAME,
     target: "branch",
     enforcement: "active",
     bypass_actors: [
-      {
-        actor_id: 5,
-        actor_type: "RepositoryRole",
-        bypass_mode: "always",
-      },
+      ...(review.adminBypass === "never"
+        ? []
+        : [
+            {
+              actor_id: ADMIN_ROLE_ID,
+              actor_type: "RepositoryRole" as const,
+              bypass_mode: RULESET_BYPASS_MODES[review.adminBypass],
+            },
+          ]),
       // Deploy keys, so that the release workflow can push the version bump
       // to main with the release deploy key. GitHub accepts GitHub Actions as
       // a bypass actor only on organization repositories; a deploy key works
@@ -543,11 +836,12 @@ export function buildMainRuleset(
       {
         type: "pull_request",
         parameters: {
-          allowed_merge_methods: ["merge", "squash"],
           dismiss_stale_reviews_on_push: false,
-          require_code_owner_review: false,
-          require_last_push_approval: false,
-          required_approving_review_count: 0,
+          ...pullRequestParameters(current),
+          allowed_merge_methods: ["merge", "squash"],
+          require_code_owner_review: review.codeOwnerReview,
+          require_last_push_approval: review.requiredApprovals >= 1,
+          required_approving_review_count: review.requiredApprovals,
           required_review_thread_resolution: true,
         },
       },
@@ -572,6 +866,7 @@ export function buildBranchProtection(
   current: BranchProtectionInput = {},
   integrationId: number,
   requiredCheck: string = REQUIRED_CHECK,
+  review: ReviewRules = DEFAULT_REVIEW_RULES,
 ): BranchProtectionOutput {
   const contexts = new Set(current.required_status_checks?.contexts ?? []);
   contexts.add(requiredCheck);
@@ -596,18 +891,26 @@ export function buildBranchProtection(
       contexts: [...contexts],
       ...(checks.size > 0 ? { checks: [...checks.values()] } : {}),
     },
-    enforce_admins: Boolean(current.enforce_admins?.enabled),
+    // Classic protection has no pull-request-only bypass, so either of the
+    // stricter modes enforces the rules on administrators.
+    enforce_admins:
+      Boolean(current.enforce_admins?.enabled) ||
+      review.adminBypass === "pull-request" ||
+      review.adminBypass === "never",
     required_pull_request_reviews: {
       ...(dismissalRestrictions
         ? { dismissal_restrictions: dismissalRestrictions }
         : {}),
       dismiss_stale_reviews: Boolean(reviews.dismiss_stale_reviews),
-      require_code_owner_reviews: Boolean(reviews.require_code_owner_reviews),
+      require_code_owner_reviews:
+        Boolean(reviews.require_code_owner_reviews) || review.codeOwnerReview,
       required_approving_review_count: Math.max(
         reviews.required_approving_review_count ?? 0,
-        0,
+        review.requiredApprovals,
       ),
-      require_last_push_approval: Boolean(reviews.require_last_push_approval),
+      require_last_push_approval:
+        Boolean(reviews.require_last_push_approval) ||
+        review.requiredApprovals >= 1,
     },
     restrictions: mapRestrictions(current.restrictions),
     required_conversation_resolution: true,

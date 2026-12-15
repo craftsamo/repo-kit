@@ -26,10 +26,12 @@ import {
   normalizeSelectedActions,
   offersSecretScanning,
   parseArguments,
+  planMainProtection,
   planReleaseKey,
   RELEASE_KEY_SECRET,
   RELEASE_KEY_TITLE,
-  REPOSITORY_RULESET_NAME,
+  resolveReviewRules,
+  reviewRulesOf,
   usesReleaseKey,
   workflowActionPatterns,
 } from "./policy.mts";
@@ -65,7 +67,7 @@ import {
 } from "./labels.mts";
 import {
   applyMainProtection,
-  mainProtectionUnavailable,
+  readMainProtection,
   runRequiredChecks,
 } from "./protection.mts";
 import { repositoryRoot } from "../repository-root.mts";
@@ -226,6 +228,18 @@ function readWorkflows(): string[] {
   return readdirSync(directory)
     .filter((file) => /\.ya?ml$/.test(file))
     .map((file) => readFileSync(path.join(directory, file), "utf8"));
+}
+
+const CODEOWNERS_FILES = [
+  "CODEOWNERS",
+  ".github/CODEOWNERS",
+  "docs/CODEOWNERS",
+];
+
+function hasCodeOwners(): boolean {
+  return CODEOWNERS_FILES.some((file) =>
+    existsSync(path.join(repositoryRoot(), file)),
+  );
 }
 
 function getActionsState(repository: string): ActionsState {
@@ -601,9 +615,12 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
       ? getReleaseKeyState(repository)
       : undefined;
     const releaseKeyPlan = releaseKeyState && planReleaseKey(releaseKeyState);
-    const protectionUnavailable = mainProtectionUnavailable(
-      repository,
-      state.visibility,
+    const protection = readMainProtection(repository, state.visibility);
+    const review = resolveReviewRules(
+      args,
+      reviewRulesOf(
+        protection.kind === "ruleset" ? protection.ruleset : undefined,
+      ),
     );
 
     printDiff("Repository settings", repositoryChanges);
@@ -686,13 +703,23 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
         `\nRelease deploy key\n  No workflow reads ${RELEASE_KEY_SECRET}; not created.`,
       );
     }
-    if (protectionUnavailable === undefined) {
-      console.log(`\nMain protection: ${REPOSITORY_RULESET_NAME}`);
+    if (protection.kind === "unavailable") {
+      skip("Main protection", protection.reason);
+    } else {
+      const plan = planMainProtection(protection, review, {
+        requiredCheck: args.requiredCheck,
+        releaseKey,
+      });
+      printDiff(plan.title, plan.changes);
       console.log(
         `Required status check: ${args.requiredCheck} (${args.ciWorkflow})`,
       );
-    } else {
-      skip("Main protection", protectionUnavailable);
+      for (const note of plan.notes) console.log(`  ${note}`);
+      if (plan.codeOwnerReview && !hasCodeOwners()) {
+        console.log(
+          "  Code owner review is on, but the repository has no CODEOWNERS file in the root, .github/ or docs/, so it requires no one's review.",
+        );
+      }
     }
     if (shaPinningRequired) {
       console.warn(
@@ -762,14 +789,14 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
     if (releaseKeyPlan && releaseKeyState) {
       applyReleaseKey(repository, releaseKeyPlan, releaseKeyState);
     }
-    if (protectionUnavailable === undefined) {
+    if (protection.kind !== "unavailable") {
       const integrationId = await runRequiredChecks(repository, args);
-      applyMainProtection(
-        repository,
-        integrationId,
-        args.requiredCheck,
+      applyMainProtection(repository, integrationId, {
+        requiredCheck: args.requiredCheck,
         releaseKey,
-      );
+        review,
+        protection,
+      });
     }
     printNotApplied(skipped);
     console.log("\nGitHub repository setup completed.");
