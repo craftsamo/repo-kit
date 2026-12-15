@@ -14,6 +14,7 @@ import type { Interface } from "node:readline/promises";
 import { UsageError } from "../errors.mts";
 import { api, CommandError, getRepositoryName } from "../github/gh.mts";
 import type { ApiRequest, RepositoryRestState } from "../github/gh.mts";
+import { readContributionAccess } from "../github/contributions.mts";
 import { getCurrentLabels, readLabels } from "../github/labels.mts";
 import { getPrivateVulnerabilityReporting } from "../github/setup.mts";
 import { repositoryRoot } from "../repository-root.mts";
@@ -331,6 +332,7 @@ export async function run(argv: string[]): Promise<void> {
   const root = repositoryRoot();
   const repository = getRepositoryName();
   const state = api<RepositoryRestState>("GET", `/repos/${repository}`)!;
+  const access = readContributionAccess(repository, state);
   const isPublic = state.visibility === "public";
   const privateReporting =
     isPublic && getPrivateVulnerabilityReporting(repository).enabled;
@@ -351,11 +353,17 @@ export async function run(argv: string[]): Promise<void> {
     securityPolicy: findExisting(root, "SECURITY.md") ?? "SECURITY.md",
     project,
     labels,
+    access,
   });
   if (license) files.push(license);
 
   const plan = planCommunityFiles(root, files);
   printPlan(repository, plan);
+  if (access.issues === "off") {
+    console.log(
+      "\nIssue forms are not written, since the repository has Issues off; existing ones are left as they are.",
+    );
+  }
   if (plan.write.length === 0) {
     console.log(
       "Nothing to write; the repository already has every community file.",

@@ -141,11 +141,16 @@ The files carry what repo-kit can read from the repository:
 - A link to private vulnerability reporting, added when it is on, which
   `setup github` turns on for public repositories, and on each issue form a
   label the repository has
+- Who may open pull requests and issues, which `setup github` can limit: the
+  guide then tells an outside contributor what they can do instead, or leaves a
+  TODO to name a contact when they can open neither; with Issues off, the issue
+  forms and the pull request template's `Closes #` line are left out
 
 What it cannot know, such as the supported versions in `SECURITY.md`, is left
 as a `<!-- TODO: … -->` comment, and the command lists them after writing.
 The issue forms turn off blank issues and link the README instead. Review the
-files and commit them.
+files and commit them. Since the files are written once, run it after
+`setup github`, so they match what it sets.
 
 | Option           | Default |                                                                    |
 | ---------------- | ------- | ------------------------------------------------------------------ |

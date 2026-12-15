@@ -7,7 +7,7 @@ Fix a vulnerability through a private advisory, as SECURITY.md describes, not he
 
 <!-- Describe what this pull request changes and why. -->
 
-Closes #
+{{closes}}
 
 ## How you checked it
 
