@@ -6,6 +6,7 @@ import {
   applyPullRequestLimit,
   getIssueCreationPolicy,
   getPullRequestLimit,
+  readContributionAccess,
 } from "../../src/github/contributions.mts";
 import { CommandError } from "../../src/github/gh.mts";
 
@@ -124,6 +125,71 @@ describe("pull request limit", () => {
     assert.throws(
       () => applyPullRequestLimit("owner/repo", { enabled: false }, failing),
       /Server Error/,
+    );
+  });
+});
+
+describe("readContributionAccess", () => {
+  const policyResponse = (issueCreationPolicy) => () => ({
+    data: { repository: { id: "R_1", issueCreationPolicy } },
+  });
+  const state = (extra = {}) => ({ full_name: "owner/repo", ...extra });
+  const mustNotRequest = () => {
+    throw new Error("no request expected");
+  };
+
+  it("reads issues as off without asking who may open them", () => {
+    assert.deepEqual(
+      readContributionAccess(
+        "owner/repo",
+        state({ has_issues: false, pull_request_creation_policy: "all" }),
+        mustNotRequest,
+      ),
+      { pullRequests: "all", issues: "off" },
+    );
+    assert.deepEqual(
+      readContributionAccess(
+        "owner/repo",
+        state({
+          has_issues: false,
+          pull_request_creation_policy: "collaborators_only",
+        }),
+        mustNotRequest,
+      ),
+      { pullRequests: "collaborators", issues: "off" },
+    );
+  });
+
+  it("reads collaborators only for issues", () => {
+    assert.deepEqual(
+      readContributionAccess(
+        "owner/repo",
+        state({ has_issues: true }),
+        policyResponse("COLLABORATORS_ONLY"),
+      ),
+      { pullRequests: "all", issues: "collaborators" },
+    );
+  });
+
+  it("reads pull requests as all when GitHub reports no policy", () => {
+    assert.deepEqual(
+      readContributionAccess(
+        "owner/repo",
+        state(),
+        policyResponse("COLLABORATORS_ONLY"),
+      ),
+      { pullRequests: "all", issues: "collaborators" },
+    );
+  });
+
+  it("reads issues as all when GitHub reports no policy", () => {
+    assert.deepEqual(
+      readContributionAccess(
+        "owner/repo",
+        state({ pull_request_creation_policy: "collaborators_only" }),
+        policyResponse(null),
+      ),
+      { pullRequests: "collaborators", issues: "all" },
     );
   });
 });

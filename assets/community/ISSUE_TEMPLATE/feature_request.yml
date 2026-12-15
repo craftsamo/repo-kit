@@ -19,9 +19,4 @@ body:
     id: alternatives
     attributes:
       label: What you tried instead
-  - type: checkboxes
-    id: contribution
-    attributes:
-      label: Contribution
-      options:
-        - label: I would like to open the pull request for this.
+{{contribution}}

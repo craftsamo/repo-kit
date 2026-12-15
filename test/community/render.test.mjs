@@ -359,3 +359,188 @@ describe("renderCommunityFiles", () => {
     });
   });
 });
+
+describe("who may contribute", () => {
+  const base = {
+    repository: "craftsamo/example-repo",
+    privateReporting: true,
+    securityPolicy: "SECURITY.md",
+    labels: [],
+    project: { checks: [] },
+  };
+  const issuesLink =
+    "[issues](https://github.com/craftsamo/example-repo/issues)";
+  const pullsLink =
+    "[pull requests](https://github.com/craftsamo/example-repo/pulls?q=is%3Apr)";
+  const search = `- Search the ${issuesLink} and ${pullsLink} first, closed ones included.`;
+  const openIssue =
+    "- Open an issue before starting a large change or a new feature, so it can be agreed first.";
+  const directFix =
+    "- A fix for a bug or a documentation error can go straight to a pull request.";
+  const draft =
+    "describe it in a draft pull request, so it can be agreed before you build it.";
+  const outsideTodo =
+    "Say how someone outside the project can report a bug or suggest a change, such as an email address or a forum.";
+
+  const render = (access) => renderCommunityFiles({ ...base, access });
+  const find = (files, file) => files.find((f) => f.path === file)?.content;
+  const contributing = (access) => find(render(access), "CONTRIBUTING.md");
+  const section = (content) =>
+    content.slice(
+      content.indexOf("## Before you start"),
+      content.indexOf("## Setup"),
+    );
+
+  it("keeps every file as it was when nothing is limited", () => {
+    const files = render(undefined);
+    assert.deepEqual(files, render({ pullRequests: "all", issues: "all" }));
+    assert.equal(files.length, 7);
+    assert.equal(
+      section(find(files, "CONTRIBUTING.md")),
+      `## Before you start
+
+${search}
+${openIssue}
+${directFix}
+- Report a vulnerability privately as [SECURITY.md](SECURITY.md) describes, not in an issue or pull request.
+
+`,
+    );
+    assert.match(
+      find(files, "CONTRIBUTING.md"),
+      /how you checked it, and the issue it closes\./,
+    );
+    assert.match(
+      find(files, ".github/PULL_REQUEST_TEMPLATE.md"),
+      /^Closes #$/m,
+    );
+  });
+
+  it("sends reports to issues when only collaborators open pull requests", () => {
+    const content = contributing({
+      pullRequests: "collaborators",
+      issues: "all",
+    });
+    assert.ok(content.includes(search));
+    assert.ok(
+      content.includes(
+        "- Only collaborators open pull requests here. Report a bug or propose a change in an issue instead, and a collaborator takes it from there.",
+      ),
+    );
+    assert.ok(!content.includes(openIssue));
+    assert.ok(!content.includes(directFix));
+  });
+
+  it("asks for a draft pull request when only collaborators open issues", () => {
+    const content = contributing({
+      pullRequests: "all",
+      issues: "collaborators",
+    });
+    assert.ok(content.includes(search));
+    assert.ok(
+      content.includes(
+        `- Only collaborators open issues here. Before starting a large change or a new feature, ${draft}`,
+      ),
+    );
+    assert.ok(content.includes(directFix));
+    assert.ok(!content.includes(openIssue));
+  });
+
+  it("names a contact when only collaborators open both", () => {
+    const content = contributing({
+      pullRequests: "collaborators",
+      issues: "collaborators",
+    });
+    assert.ok(content.includes(search));
+    assert.ok(
+      content.includes(
+        `- Only collaborators open issues and pull requests here. <!-- TODO: ${outsideTodo} -->`,
+      ),
+    );
+    assert.ok(listTodos(content).includes(outsideTodo));
+    assert.ok(!content.includes(openIssue));
+    assert.ok(!content.includes(directFix));
+  });
+
+  it("renders every file when issues are limited to collaborators", () => {
+    assert.equal(
+      render({ pullRequests: "all", issues: "collaborators" }).length,
+      7,
+    );
+  });
+
+  describe("the feature form", () => {
+    const formPath = ".github/ISSUE_TEMPLATE/feature_request.yml";
+    const form = (access) => find(render(access), formPath);
+
+    it("keeps the pull request checkbox when pull requests are open to all", () => {
+      for (const issues of ["all", "collaborators"]) {
+        const content = form({ pullRequests: "all", issues });
+        assert.ok(content.includes("label: Contribution"), issues);
+        assert.ok(
+          content.endsWith(
+            "- label: I would like to open the pull request for this.\n",
+          ),
+          issues,
+        );
+        assert.ok(!content.endsWith("\n\n"), issues);
+      }
+    });
+
+    it("has no Contribution block when only collaborators open pull requests", () => {
+      for (const issues of ["all", "collaborators"]) {
+        const content = form({ pullRequests: "collaborators", issues });
+        assert.ok(!content.includes("Contribution"), issues);
+        assert.ok(content.endsWith("\n") && !content.endsWith("\n\n"), issues);
+      }
+    });
+  });
+
+  describe("with issues off", () => {
+    const offSearch = `- Search the ${pullsLink} first, closed ones included.`;
+
+    const checkOff = (files) => {
+      const content = find(files, "CONTRIBUTING.md");
+      assert.ok(content.includes(offSearch));
+      assert.ok(!content.includes("/issues)"));
+      assert.ok(
+        content.includes(
+          "- Describe what it changes and why, and how you checked it.",
+        ),
+      );
+      assert.ok(!content.includes("the issue it closes"));
+      assert.deepEqual(
+        files.map((file) => file.path),
+        ["CONTRIBUTING.md", "SECURITY.md", ".github/PULL_REQUEST_TEMPLATE.md"],
+      );
+      assert.ok(
+        !find(files, ".github/PULL_REQUEST_TEMPLATE.md").includes("Closes #"),
+      );
+      assert.ok(!content.includes(openIssue));
+      return content;
+    };
+
+    it("asks for a draft pull request when anyone may open pull requests", () => {
+      const content = checkOff(render({ pullRequests: "all", issues: "off" }));
+      assert.ok(
+        content.includes(
+          `- This repository does not use issues. Before starting a large change or a new feature, ${draft}`,
+        ),
+      );
+      assert.ok(content.includes(directFix));
+    });
+
+    it("names a contact when only collaborators open pull requests", () => {
+      const content = checkOff(
+        render({ pullRequests: "collaborators", issues: "off" }),
+      );
+      assert.ok(
+        content.includes(
+          `- Only collaborators open pull requests here, and this repository does not use issues. <!-- TODO: ${outsideTodo} -->`,
+        ),
+      );
+      assert.ok(listTodos(content).includes(outsideTodo));
+      assert.ok(!content.includes(directFix));
+    });
+  });
+});

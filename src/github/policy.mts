@@ -36,6 +36,12 @@ export type ContributorAccess = "all" | "collaborators";
 /** Who may open issues, or `off` when the repository has no issues. */
 export type IssueAccess = ContributorAccess | "off";
 
+/** Who may open pull requests and issues in a repository. */
+export interface ContributionAccess {
+  pullRequests: ContributorAccess;
+  issues: IssueAccess;
+}
+
 /** GitHub's value for who may open pull requests or issues, as REST names it. */
 export type CreationPolicy = "all" | "collaborators_only";
 

@@ -1,11 +1,28 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { assetPath } from "../package-root.mts";
+import type { ContributionAccess } from "../github/policy.mts";
 import type { ProjectInfo } from "./project.mts";
 
 const BUG_LABEL_CANDIDATES = ["bug", "fix", "type: bug"] as const;
 const FEATURE_LABEL_CANDIDATES = ["enhancement", "feature"] as const;
 const QUESTION_LABEL_CANDIDATES = ["question"] as const;
+
+const OPEN_ACCESS: ContributionAccess = { pullRequests: "all", issues: "all" };
+
+const CONTRIBUTION_FIELD = `  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to open the pull request for this.`;
+
+const AGREE_IN_DRAFT =
+  "describe it in a draft pull request, so it can be agreed before you build it.";
+const DIRECT_FIX =
+  "- A fix for a bug or a documentation error can go straight to a pull request.";
+const OUTSIDE_CONTACT_TODO =
+  "Say how someone outside the project can report a bug or suggest a change, such as an email address or a forum.";
 
 export interface CommunityContext {
   /** The repository in owner/name form. */
@@ -17,6 +34,8 @@ export interface CommunityContext {
   project: ProjectInfo;
   /** Label names that exist in the repository. */
   labels: readonly string[];
+  /** Who may open pull requests and issues; undefined when neither is limited. */
+  access?: ContributionAccess;
 }
 
 export interface CommunityFile {
@@ -128,6 +147,59 @@ function buildContributingChecks(project: ProjectInfo): string {
   return `Run these before you push:\n\n\`\`\`sh\n${commands.join("\n")}\n\`\`\``;
 }
 
+function buildProposing(context: CommunityContext): string {
+  const { pullRequests, issues } = context.access ?? OPEN_ACCESS;
+  const pullsLink = `[pull requests](https://github.com/${context.repository}/pulls?q=is%3Apr)`;
+  const issuesLink = `[issues](https://github.com/${context.repository}/issues)`;
+  const search =
+    issues === "off"
+      ? `- Search the ${pullsLink} first, closed ones included.`
+      : `- Search the ${issuesLink} and ${pullsLink} first, closed ones included.`;
+
+  const lines: string[] = [search];
+  if (pullRequests === "collaborators") {
+    if (issues === "all") {
+      lines.push(
+        "- Only collaborators open pull requests here. Report a bug or propose a change in an issue instead, and a collaborator takes it from there.",
+      );
+    } else if (issues === "collaborators") {
+      lines.push(
+        `- Only collaborators open issues and pull requests here. ${todo(OUTSIDE_CONTACT_TODO)}`,
+      );
+    } else {
+      lines.push(
+        `- Only collaborators open pull requests here, and this repository does not use issues. ${todo(OUTSIDE_CONTACT_TODO)}`,
+      );
+    }
+  } else if (issues === "all") {
+    lines.push(
+      "- Open an issue before starting a large change or a new feature, so it can be agreed first.",
+      DIRECT_FIX,
+    );
+  } else if (issues === "collaborators") {
+    lines.push(
+      `- Only collaborators open issues here. Before starting a large change or a new feature, ${AGREE_IN_DRAFT}`,
+      DIRECT_FIX,
+    );
+  } else {
+    lines.push(
+      `- This repository does not use issues. Before starting a large change or a new feature, ${AGREE_IN_DRAFT}`,
+      DIRECT_FIX,
+    );
+  }
+  return lines.join("\n");
+}
+
+function buildDescribe(access: ContributionAccess): string {
+  return access.issues === "off"
+    ? "Describe what it changes and why, and how you checked it."
+    : "Describe what it changes and why, how you checked it, and the issue it closes.";
+}
+
+function buildCloses(access: ContributionAccess): string {
+  return access.issues === "off" ? "" : "Closes #";
+}
+
 function buildCommits(project: ProjectInfo): string {
   if (project.conventionalCommits) {
     return "Commits follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): subject`, in the imperative, such as `fix(parser): handle empty input`. Keep each commit to one change; the body says why, when the subject cannot.";
@@ -218,8 +290,12 @@ function cleanMarkdown(content: string): string {
   return content.replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
 }
 
-function ensureNewline(content: string): string {
-  return content.endsWith("\n") ? content : content + "\n";
+function endWithOneNewline(content: string): string {
+  return content.trimEnd() + "\n";
+}
+
+function buildContribution(access: ContributionAccess): string {
+  return access.pullRequests === "collaborators" ? "" : CONTRIBUTION_FIELD;
 }
 
 /**
@@ -229,12 +305,14 @@ export function renderCommunityFiles(
   context: CommunityContext,
 ): CommunityFile[] {
   const name = repositoryName(context.repository);
+  const access = context.access ?? OPEN_ACCESS;
 
   const files: Array<{
     asset: string[];
     path: string;
     values: Record<string, string>;
     markdown?: boolean;
+    issueForm?: boolean;
   }> = [
     {
       asset: ["community", "CONTRIBUTING.md"],
@@ -251,6 +329,8 @@ export function renderCommunityFiles(
         release: buildRelease(context.project),
         license: buildLicense(context.project),
         securityLink: buildSecurityLink(context.securityPolicy),
+        proposing: buildProposing(context),
+        describe: buildDescribe(access),
       },
       markdown: true,
     },
@@ -267,6 +347,7 @@ export function renderCommunityFiles(
       path: ".github/PULL_REQUEST_TEMPLATE.md",
       values: {
         checks: buildPrChecks(context.project),
+        closes: buildCloses(access),
       },
       markdown: true,
     },
@@ -277,13 +358,16 @@ export function renderCommunityFiles(
         name,
         labels: buildLabelsField(context.labels, BUG_LABEL_CANDIDATES),
       },
+      issueForm: true,
     },
     {
       asset: ["community", "ISSUE_TEMPLATE", "feature_request.yml"],
       path: ".github/ISSUE_TEMPLATE/feature_request.yml",
       values: {
         labels: buildLabelsField(context.labels, FEATURE_LABEL_CANDIDATES),
+        contribution: buildContribution(access),
       },
+      issueForm: true,
     },
     {
       asset: ["community", "ISSUE_TEMPLATE", "question.yml"],
@@ -291,6 +375,7 @@ export function renderCommunityFiles(
       values: {
         labels: buildLabelsField(context.labels, QUESTION_LABEL_CANDIDATES),
       },
+      issueForm: true,
     },
     {
       asset: ["community", "ISSUE_TEMPLATE", "config.yml"],
@@ -298,15 +383,18 @@ export function renderCommunityFiles(
       values: {
         contactLinks: buildContactLinks(context),
       },
+      issueForm: true,
     },
   ];
 
-  return files.map(({ asset, path: filePath, values, markdown }) => {
-    const template = readFileSync(assetPath(...asset), "utf8");
-    const content = fillTemplate(template, values);
-    return {
-      path: filePath,
-      content: markdown ? cleanMarkdown(content) : ensureNewline(content),
-    };
-  });
+  return files
+    .filter(({ issueForm }) => !(issueForm && access.issues === "off"))
+    .map(({ asset, path: filePath, values, markdown }) => {
+      const template = readFileSync(assetPath(...asset), "utf8");
+      const content = fillTemplate(template, values);
+      return {
+        path: filePath,
+        content: markdown ? cleanMarkdown(content) : endWithOneNewline(content),
+      };
+    });
 }
