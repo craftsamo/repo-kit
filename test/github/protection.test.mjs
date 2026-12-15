@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { CommandError } from "../../src/github/gh.mts";
-import { mainProtectionUnavailable } from "../../src/github/protection.mts";
+import {
+  getMainRuleset,
+  mainProtectionUnavailable,
+} from "../../src/github/protection.mts";
 
 const httpError = (status, message) =>
   new CommandError("gh api", { stderr: `gh: ${message} (HTTP ${status})` });
@@ -23,6 +26,53 @@ const fakeRequest = (answers) => {
   };
   return { calls, request };
 };
+
+describe("main ruleset", () => {
+  const RULESET = "/repos/owner/repo/rulesets/7";
+  const own = { id: 7, name: "Protect main", source_type: "Repository" };
+
+  it("reads the repository's own ruleset", () => {
+    const state = { id: 7, rules: [] };
+    const { calls, request } = fakeRequest({
+      [RULESETS]: [
+        { id: 3, name: "Protect main", source_type: "Organization" },
+        own,
+      ],
+      [RULESET]: state,
+    });
+
+    assert.equal(getMainRuleset("owner/repo", request), state);
+    assert.deepEqual(calls, [
+      ["GET", RULESETS],
+      ["GET", RULESET],
+    ]);
+  });
+
+  it("is undefined without such a ruleset", () => {
+    const { calls, request } = fakeRequest({
+      [RULESETS]: [
+        { id: 3, name: "Protect main", source_type: "Organization" },
+      ],
+    });
+
+    assert.equal(getMainRuleset("owner/repo", request), undefined);
+    assert.deepEqual(calls, [["GET", RULESETS]]);
+  });
+
+  it("is undefined where rulesets are unavailable", () => {
+    const { request } = fakeRequest({ [RULESETS]: httpError(403, UPGRADE) });
+
+    assert.equal(getMainRuleset("owner/repo", request), undefined);
+  });
+
+  it("throws on a server error", () => {
+    const { request } = fakeRequest({
+      [RULESETS]: httpError(500, "Server Error"),
+    });
+
+    assert.throws(() => getMainRuleset("owner/repo", request), CommandError);
+  });
+});
 
 describe("main protection availability", () => {
   it("is available when rulesets can be read", () => {

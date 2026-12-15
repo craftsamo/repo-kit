@@ -21,6 +21,8 @@ import {
   buildRepositorySettings,
   buildRetentionSettings,
   buildSecurityAndAnalysis,
+  describeMainRuleset,
+  describeReviewRules,
   diffObject,
   MODEL_VARIABLES,
   normalizeSelectedActions,
@@ -30,6 +32,8 @@ import {
   RELEASE_KEY_SECRET,
   RELEASE_KEY_TITLE,
   REPOSITORY_RULESET_NAME,
+  resolveReviewRules,
+  reviewRulesOf,
   usesReleaseKey,
   workflowActionPatterns,
 } from "./policy.mts";
@@ -65,6 +69,7 @@ import {
 } from "./labels.mts";
 import {
   applyMainProtection,
+  getMainRuleset,
   mainProtectionUnavailable,
   runRequiredChecks,
 } from "./protection.mts";
@@ -226,6 +231,18 @@ function readWorkflows(): string[] {
   return readdirSync(directory)
     .filter((file) => /\.ya?ml$/.test(file))
     .map((file) => readFileSync(path.join(directory, file), "utf8"));
+}
+
+const CODEOWNERS_FILES = [
+  "CODEOWNERS",
+  ".github/CODEOWNERS",
+  "docs/CODEOWNERS",
+];
+
+function hasCodeOwners(): boolean {
+  return CODEOWNERS_FILES.some((file) =>
+    existsSync(path.join(repositoryRoot(), file)),
+  );
 }
 
 function getActionsState(repository: string): ActionsState {
@@ -605,6 +622,12 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
       repository,
       state.visibility,
     );
+    const mainRuleset =
+      protectionUnavailable === undefined
+        ? getMainRuleset(repository)
+        : undefined;
+    const currentReview = reviewRulesOf(mainRuleset);
+    const review = resolveReviewRules(args, currentReview);
 
     printDiff("Repository settings", repositoryChanges);
     printDiff(
@@ -687,10 +710,29 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
       );
     }
     if (protectionUnavailable === undefined) {
-      console.log(`\nMain protection: ${REPOSITORY_RULESET_NAME}`);
+      printDiff(
+        `Main protection: ${REPOSITORY_RULESET_NAME}`,
+        diffObject(
+          mainRuleset && describeMainRuleset(mainRuleset),
+          describeReviewRules(review),
+        ),
+      );
       console.log(
         `Required status check: ${args.requiredCheck} (${args.ciWorkflow})`,
       );
+      if (
+        review.adminBypass === "pull-request" ||
+        review.adminBypass === "never"
+      ) {
+        console.log(
+          "  Administrators cannot push to main, so release publish and release sync from a checkout will fail; publish with the release workflow, whose deploy key may still push.",
+        );
+      }
+      if (review.codeOwnerReview && !hasCodeOwners()) {
+        console.log(
+          "  Code owner review is on, but the repository has no CODEOWNERS file in the root, .github/ or docs/, so it requires no one's review.",
+        );
+      }
     } else {
       skip("Main protection", protectionUnavailable);
     }
@@ -764,12 +806,12 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
     }
     if (protectionUnavailable === undefined) {
       const integrationId = await runRequiredChecks(repository, args);
-      applyMainProtection(
-        repository,
-        integrationId,
-        args.requiredCheck,
+      applyMainProtection(repository, integrationId, {
+        requiredCheck: args.requiredCheck,
         releaseKey,
-      );
+        review,
+        current: mainRuleset,
+      });
     }
     printNotApplied(skipped);
     console.log("\nGitHub repository setup completed.");

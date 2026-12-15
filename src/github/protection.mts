@@ -3,7 +3,12 @@ import {
   buildMainRuleset,
   REPOSITORY_RULESET_NAME,
 } from "./policy.mts";
-import type { BranchProtectionInput, SetupArguments } from "./policy.mts";
+import type {
+  BranchProtectionInput,
+  ReviewRules,
+  RulesetState,
+  SetupArguments,
+} from "./policy.mts";
 import { api, CommandError, runCommand } from "./gh.mts";
 import type { ApiRequest } from "./gh.mts";
 
@@ -46,6 +51,9 @@ interface RulesetResponse {
   name: string;
   source_type?: string;
 }
+
+const rulesetsEndpoint = (repository: string): string =>
+  `/repos/${repository}/rulesets?includes_parents=false&targets=branch`;
 
 const delay = (milliseconds: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -174,6 +182,7 @@ function applyBranchProtection(
   repository: string,
   integrationId: number,
   requiredCheck: string,
+  review: ReviewRules,
 ): void {
   let current: BranchProtectionInput = {};
   try {
@@ -188,7 +197,7 @@ function applyBranchProtection(
   api(
     "PUT",
     `/repos/${repository}/branches/main/protection`,
-    buildBranchProtection(current, integrationId, requiredCheck),
+    buildBranchProtection(current, integrationId, requiredCheck, review),
   );
 }
 
@@ -218,10 +227,7 @@ export function mainProtectionUnavailable(
 ): string | undefined {
   let rulesetsRefused = false;
   try {
-    request(
-      "GET",
-      `/repos/${repository}/rulesets?includes_parents=false&targets=branch`,
-    );
+    request("GET", rulesetsEndpoint(repository));
     return undefined;
   } catch (error) {
     if (!isRulesetUnavailable(error)) throw error;
@@ -251,20 +257,60 @@ export function mainProtectionUnavailable(
   }
 }
 
+/**
+ * The repository's own `Protect main` ruleset as GitHub holds it, or
+ * undefined when there is none, or when rulesets are unavailable and classic
+ * protection is in use. The list carries no rules, so the ruleset is read by
+ * its id.
+ */
+export function getMainRuleset(
+  repository: string,
+  request: ApiRequest = api,
+): RulesetState | undefined {
+  let rulesets: RulesetResponse[];
+  try {
+    rulesets = request<RulesetResponse[]>("GET", rulesetsEndpoint(repository))!;
+  } catch (error) {
+    if (isRulesetUnavailable(error)) return undefined;
+    throw error;
+  }
+  const found = rulesets.find(
+    (ruleset) =>
+      ruleset.name === REPOSITORY_RULESET_NAME &&
+      ruleset.source_type === "Repository",
+  );
+  if (!found) return undefined;
+  return request<RulesetState>(
+    "GET",
+    `/repos/${repository}/rulesets/${found.id}`,
+  );
+}
+
 export function applyMainProtection(
   repository: string,
   integrationId: number,
-  requiredCheck: string,
-  releaseKey: boolean,
+  {
+    requiredCheck,
+    releaseKey,
+    review,
+    current: currentRuleset,
+  }: {
+    requiredCheck: string;
+    releaseKey: boolean;
+    review: ReviewRules;
+    current?: RulesetState | undefined;
+  },
 ): void {
   const desired = buildMainRuleset(integrationId, {
     requiredCheck,
     releaseKey,
+    review,
+    current: currentRuleset,
   });
   try {
     const rulesets = api<RulesetResponse[]>(
       "GET",
-      `/repos/${repository}/rulesets?includes_parents=false&targets=branch`,
+      rulesetsEndpoint(repository),
     )!;
     const current = rulesets.find(
       (ruleset) =>
@@ -282,6 +328,6 @@ export function applyMainProtection(
     console.warn(
       "Rulesets are unavailable; applying classic branch protection.",
     );
-    applyBranchProtection(repository, integrationId, requiredCheck);
+    applyBranchProtection(repository, integrationId, requiredCheck, review);
   }
 }

@@ -11,6 +11,9 @@ import {
   buildRepositorySettings,
   buildRetentionSettings,
   buildSecurityAndAnalysis,
+  DEFAULT_REVIEW_RULES,
+  describeMainRuleset,
+  describeReviewRules,
   diffObject,
   MODEL_VARIABLES,
   normalizeSelectedActions,
@@ -18,6 +21,8 @@ import {
   parseArguments,
   planReleaseKey,
   PROVIDER_SECRETS,
+  resolveReviewRules,
+  reviewRulesOf,
   usesReleaseKey,
   workflowActionPatterns,
 } from "../../src/github/policy.mts";
@@ -37,7 +42,13 @@ const httpError = (status, message) =>
   new CommandError("gh api", { stderr: `gh: ${message} (HTTP ${status})` });
 
 describe("parseArguments", () => {
-  const ci = { requiredCheck: "Required checks", ciWorkflow: "tests.yml" };
+  const ci = {
+    requiredCheck: "Required checks",
+    ciWorkflow: "tests.yml",
+    requiredApprovals: undefined,
+    adminBypass: undefined,
+    codeOwnerReview: undefined,
+  };
 
   it("reports a wrong argument as a usage error", () => {
     assert.throws(() => parseArguments(["--force"]), UsageError);
@@ -80,6 +91,74 @@ describe("parseArguments", () => {
       () => parseArguments(["secrets", "--required-check", "CI passed"]),
       /--required-check cannot be used with the secrets subcommand/,
     );
+  });
+
+  it("takes the review rules of main", () => {
+    const args = parseArguments([
+      "--required-approvals",
+      "2",
+      "--admin-bypass",
+      "pull-request",
+      "--code-owner-review",
+      "on",
+    ]);
+
+    assert.equal(args.requiredApprovals, 2);
+    assert.equal(args.adminBypass, "pull-request");
+    assert.equal(args.codeOwnerReview, true);
+    assert.equal(
+      parseArguments(["--code-owner-review", "off"]).codeOwnerReview,
+      false,
+    );
+    assert.equal(
+      parseArguments(["--required-approvals", "0"]).requiredApprovals,
+      0,
+    );
+    assert.equal(
+      parseArguments(["--admin-bypass", "never"]).adminBypass,
+      "never",
+    );
+  });
+
+  it("rejects a review rule it does not understand", () => {
+    assert.equal(
+      parseArguments(["--required-approvals", "6"]).requiredApprovals,
+      6,
+    );
+    for (const approvals of ["7", "11", "-1", "1.5", "two"]) {
+      assert.throws(
+        () => parseArguments(["--required-approvals", approvals]),
+        /--required-approvals takes a whole number from 0 to 6\./,
+      );
+    }
+    assert.throws(
+      () => parseArguments(["--admin-bypass", "exempt"]),
+      /--admin-bypass takes always, pull-request or never\./,
+    );
+    assert.throws(
+      () => parseArguments(["--code-owner-review", "yes"]),
+      /--code-owner-review takes on or off\./,
+    );
+    for (const option of [
+      "--required-approvals",
+      "--admin-bypass",
+      "--code-owner-review",
+    ]) {
+      assert.throws(() => parseArguments([option]), /requires a value/);
+    }
+  });
+
+  it("refuses the review rules with the secrets subcommand", () => {
+    for (const [option, value] of [
+      ["--required-approvals", "1"],
+      ["--admin-bypass", "never"],
+      ["--code-owner-review", "on"],
+    ]) {
+      assert.throws(
+        () => parseArguments(["secrets", option, value]),
+        new RegExp(`${option} cannot be used with the secrets subcommand`),
+      );
+    }
   });
 
   it("parses non-interactive setup flags", () => {
@@ -652,6 +731,276 @@ describe("main protection", () => {
     assert.deepEqual(
       buildBranchProtection({}, 0, "CI passed").required_status_checks.contexts,
       ["CI passed"],
+    );
+  });
+});
+
+describe("review rules of main", () => {
+  const ruleset = (parameters, mode = "always", actors) => ({
+    id: 7,
+    bypass_actors: actors ?? [
+      { actor_id: 5, actor_type: "RepositoryRole", bypass_mode: mode },
+    ],
+    rules: [
+      { type: "deletion" },
+      ...(parameters ? [{ type: "pull_request", parameters }] : []),
+    ],
+  });
+  const pullRequestOf = (built) =>
+    built.rules.find((rule) => rule.type === "pull_request").parameters;
+
+  it("reads them from the ruleset, with the defaults for none", () => {
+    assert.deepEqual(reviewRulesOf(undefined), DEFAULT_REVIEW_RULES);
+    assert.deepEqual(
+      reviewRulesOf(
+        ruleset(
+          {
+            required_approving_review_count: 2,
+            require_code_owner_review: true,
+          },
+          "pull_request",
+        ),
+      ),
+      {
+        requiredApprovals: 2,
+        codeOwnerReview: true,
+        adminBypass: "pull-request",
+      },
+    );
+    assert.equal(reviewRulesOf(ruleset({}, "exempt")).adminBypass, "exempt");
+    assert.equal(reviewRulesOf(ruleset({}, "other")).adminBypass, "always");
+    assert.equal(reviewRulesOf(ruleset({}, "always", [])).adminBypass, "never");
+    assert.deepEqual(reviewRulesOf(ruleset(undefined)), {
+      requiredApprovals: 0,
+      codeOwnerReview: false,
+      adminBypass: "always",
+    });
+  });
+
+  it("takes each option given and keeps the rest", () => {
+    const current = {
+      requiredApprovals: 2,
+      codeOwnerReview: true,
+      adminBypass: "exempt",
+    };
+
+    assert.deepEqual(resolveReviewRules({}, current), current);
+    assert.deepEqual(
+      resolveReviewRules(
+        { requiredApprovals: 0, codeOwnerReview: false, adminBypass: "never" },
+        current,
+      ),
+      { requiredApprovals: 0, codeOwnerReview: false, adminBypass: "never" },
+    );
+    assert.deepEqual(resolveReviewRules({ requiredApprovals: 1 }, current), {
+      ...current,
+      requiredApprovals: 1,
+    });
+  });
+
+  it("describes them for the plan", () => {
+    assert.deepEqual(
+      describeReviewRules({
+        requiredApprovals: 1,
+        codeOwnerReview: true,
+        adminBypass: "pull-request",
+      }),
+      {
+        required_approving_review_count: 1,
+        require_last_push_approval: true,
+        require_code_owner_review: true,
+        admin_bypass: "pull-request",
+      },
+    );
+    assert.equal(
+      describeReviewRules(DEFAULT_REVIEW_RULES).require_last_push_approval,
+      false,
+    );
+  });
+
+  it("describes a ruleset without a pull request rule as unset", () => {
+    assert.deepEqual(
+      describeMainRuleset({
+        id: 1,
+        bypass_actors: [
+          { actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always" },
+        ],
+        rules: [{ type: "deletion" }],
+      }),
+      {
+        required_approving_review_count: undefined,
+        require_last_push_approval: undefined,
+        require_code_owner_review: undefined,
+        admin_bypass: "always",
+      },
+    );
+  });
+
+  it("describes a ruleset's own last push approval", () => {
+    assert.deepEqual(
+      describeMainRuleset({
+        id: 1,
+        rules: [
+          {
+            type: "pull_request",
+            parameters: {
+              required_approving_review_count: 0,
+              require_last_push_approval: true,
+            },
+          },
+        ],
+      }),
+      {
+        required_approving_review_count: 0,
+        require_last_push_approval: true,
+        require_code_owner_review: false,
+        admin_bypass: "never",
+      },
+    );
+  });
+
+  it("builds the approvals, code owner review and last push approval", () => {
+    const parameters = pullRequestOf(
+      buildMainRuleset(1, {
+        review: {
+          requiredApprovals: 1,
+          codeOwnerReview: true,
+          adminBypass: "always",
+        },
+      }),
+    );
+
+    assert.equal(parameters.required_approving_review_count, 1);
+    assert.equal(parameters.require_last_push_approval, true);
+    assert.equal(parameters.require_code_owner_review, true);
+    assert.equal(parameters.dismiss_stale_reviews_on_push, false);
+    assert.equal(
+      pullRequestOf(buildMainRuleset(1)).require_last_push_approval,
+      false,
+    );
+  });
+
+  it("builds the bypass actors for each admin bypass", () => {
+    const actors = (adminBypass, releaseKey = false) =>
+      buildMainRuleset(1, {
+        releaseKey,
+        review: { ...DEFAULT_REVIEW_RULES, adminBypass },
+      }).bypass_actors;
+    const admin = (bypass_mode) => ({
+      actor_id: 5,
+      actor_type: "RepositoryRole",
+      bypass_mode,
+    });
+    const key = {
+      actor_id: null,
+      actor_type: "DeployKey",
+      bypass_mode: "always",
+    };
+
+    assert.deepEqual(actors("always"), [admin("always")]);
+    assert.deepEqual(actors("pull-request"), [admin("pull_request")]);
+    assert.deepEqual(actors("exempt"), [admin("exempt")]);
+    assert.deepEqual(actors("never"), []);
+    assert.deepEqual(actors("never", true), [key]);
+    assert.deepEqual(actors("pull-request", true), [
+      admin("pull_request"),
+      key,
+    ]);
+  });
+
+  it("sends back the parameters it does not choose", () => {
+    const required = [
+      { reviewer: { id: 1, type: "Team" }, file_patterns: ["*"] },
+    ];
+    const parameters = pullRequestOf(
+      buildMainRuleset(1, {
+        review: {
+          requiredApprovals: 0,
+          codeOwnerReview: false,
+          adminBypass: "always",
+        },
+        current: ruleset({
+          dismiss_stale_reviews_on_push: true,
+          required_reviewers: required,
+          require_extra_approval_for_unattributed_changes: false,
+          required_approving_review_count: 3,
+          require_code_owner_review: true,
+          require_last_push_approval: true,
+          allowed_merge_methods: ["rebase"],
+          required_review_thread_resolution: false,
+        }),
+      }),
+    );
+
+    assert.equal(parameters.dismiss_stale_reviews_on_push, true);
+    assert.deepEqual(parameters.required_reviewers, required);
+    assert.equal(
+      parameters.require_extra_approval_for_unattributed_changes,
+      false,
+    );
+    assert.equal(parameters.required_approving_review_count, 0);
+    assert.equal(parameters.require_code_owner_review, false);
+    assert.equal(parameters.require_last_push_approval, false);
+    assert.deepEqual(parameters.allowed_merge_methods, ["merge", "squash"]);
+    assert.equal(parameters.required_review_thread_resolution, true);
+  });
+
+  it("keeps the stricter classic protection", () => {
+    const reviews = (current, review) =>
+      buildBranchProtection(current, 1, undefined, review);
+    const strict = {
+      requiredApprovals: 1,
+      codeOwnerReview: true,
+      adminBypass: "never",
+    };
+
+    const raised = reviews({}, strict);
+    assert.equal(
+      raised.required_pull_request_reviews.required_approving_review_count,
+      1,
+    );
+    assert.equal(
+      raised.required_pull_request_reviews.require_code_owner_reviews,
+      true,
+    );
+    assert.equal(
+      raised.required_pull_request_reviews.require_last_push_approval,
+      true,
+    );
+    assert.equal(raised.enforce_admins, true);
+
+    const kept = reviews(
+      {
+        required_pull_request_reviews: {
+          required_approving_review_count: 3,
+          require_code_owner_reviews: true,
+          require_last_push_approval: true,
+        },
+        enforce_admins: { enabled: true },
+      },
+      DEFAULT_REVIEW_RULES,
+    );
+    assert.equal(
+      kept.required_pull_request_reviews.required_approving_review_count,
+      3,
+    );
+    assert.equal(
+      kept.required_pull_request_reviews.require_code_owner_reviews,
+      true,
+    );
+    assert.equal(
+      kept.required_pull_request_reviews.require_last_push_approval,
+      true,
+    );
+    assert.equal(kept.enforce_admins, true);
+
+    assert.equal(
+      reviews({}, { ...strict, adminBypass: "pull-request" }).enforce_admins,
+      true,
+    );
+    assert.equal(
+      reviews({}, { ...strict, adminBypass: "always" }).enforce_admins,
+      false,
     );
   });
 });
