@@ -6,8 +6,10 @@ import {
   buildBranchProtection,
   buildCacheRetentionSettings,
   buildDependabotSettings,
+  buildIssueCreationPolicy,
   buildMainRuleset,
   buildPrivateVulnerabilityReporting,
+  buildPullRequestLimit,
   buildRepositorySettings,
   buildRetentionSettings,
   buildSecurityAndAnalysis,
@@ -22,6 +24,7 @@ import {
   parseArguments,
   planMainProtection,
   planReleaseKey,
+  planRepositorySettings,
   PROVIDER_SECRETS,
   resolveReviewRules,
   reviewRulesOf,
@@ -33,6 +36,7 @@ import { CommandError } from "../../src/github/gh.mts";
 import {
   applyActionsSettings,
   applyCacheRetention,
+  applyRepositorySettings,
   applyPrivateVulnerabilityReporting,
   applySecurityAndAnalysis,
   getCacheRetentionState,
@@ -50,6 +54,9 @@ describe("parseArguments", () => {
     requiredApprovals: undefined,
     adminBypass: undefined,
     codeOwnerReview: undefined,
+    pullRequests: undefined,
+    issues: undefined,
+    maxOpenPullRequests: undefined,
   };
 
   it("reports a wrong argument as a usage error", () => {
@@ -163,6 +170,77 @@ describe("parseArguments", () => {
     }
   });
 
+  it("takes who may open pull requests and issues, and the cap", () => {
+    const args = parseArguments([
+      "--pull-requests",
+      "collaborators",
+      "--issues",
+      "off",
+      "--max-open-pull-requests",
+      "5",
+    ]);
+
+    assert.equal(args.pullRequests, "collaborators");
+    assert.equal(args.issues, "off");
+    assert.equal(args.maxOpenPullRequests, 5);
+    assert.equal(
+      parseArguments(["--pull-requests", "all"]).pullRequests,
+      "all",
+    );
+    for (const issues of ["all", "collaborators", "off"]) {
+      assert.equal(parseArguments(["--issues", issues]).issues, issues);
+    }
+    assert.equal(
+      parseArguments(["--max-open-pull-requests", "1"]).maxOpenPullRequests,
+      1,
+    );
+    assert.equal(
+      parseArguments(["--max-open-pull-requests", "1000"]).maxOpenPullRequests,
+      1000,
+    );
+    assert.equal(
+      parseArguments(["--max-open-pull-requests", "off"]).maxOpenPullRequests,
+      "off",
+    );
+  });
+
+  it("rejects who may contribute and a cap it does not understand", () => {
+    assert.throws(
+      () => parseArguments(["--pull-requests", "everyone"]),
+      /--pull-requests takes all or collaborators\./,
+    );
+    assert.throws(
+      () => parseArguments(["--issues", "none"]),
+      /--issues takes all, collaborators or off\./,
+    );
+    for (const limit of ["0", "1001", "-1", "1.5", "five"]) {
+      assert.throws(
+        () => parseArguments(["--max-open-pull-requests", limit]),
+        /--max-open-pull-requests takes a whole number from 1 to 1000, or off\./,
+      );
+    }
+    for (const option of [
+      "--pull-requests",
+      "--issues",
+      "--max-open-pull-requests",
+    ]) {
+      assert.throws(() => parseArguments([option]), /requires a value/);
+    }
+  });
+
+  it("refuses who may contribute with the secrets subcommand", () => {
+    for (const [option, value] of [
+      ["--pull-requests", "all"],
+      ["--issues", "all"],
+      ["--max-open-pull-requests", "1"],
+    ]) {
+      assert.throws(
+        () => parseArguments(["secrets", option, value]),
+        new RegExp(`${option} cannot be used with the secrets subcommand`),
+      );
+    }
+  });
+
   it("parses non-interactive setup flags", () => {
     assert.deepEqual(
       parseArguments([
@@ -238,7 +316,6 @@ describe("repository settings", () => {
   it("builds the agreed merge and feature policy", () => {
     assert.deepEqual(buildRepositorySettings(), {
       default_branch: "main",
-      has_issues: true,
       has_projects: true,
       has_wiki: false,
       has_discussions: false,
@@ -260,6 +337,178 @@ describe("repository settings", () => {
       buildRepositorySettings({ description: "Example" }).description,
       "Example",
     );
+  });
+
+  it("sets issues only when asked", () => {
+    assert.equal(
+      buildRepositorySettings({}, { issues: "off" }).has_issues,
+      false,
+    );
+    assert.equal(
+      buildRepositorySettings({}, { issues: "collaborators" }).has_issues,
+      true,
+    );
+    assert.equal(
+      buildRepositorySettings({}, { issues: "all" }).has_issues,
+      true,
+    );
+  });
+
+  it("sets who may open pull requests only when asked", () => {
+    assert.equal(
+      buildRepositorySettings({}, { pullRequests: "collaborators" })
+        .pull_request_creation_policy,
+      "collaborators_only",
+    );
+    assert.equal(
+      buildRepositorySettings({}, { pullRequests: "all" })
+        .pull_request_creation_policy,
+      "all",
+    );
+  });
+});
+
+describe("planRepositorySettings", () => {
+  it("shows Issues turned on and the policy restricted", () => {
+    const state = { ...buildRepositorySettings(), has_issues: false };
+    const settings = buildRepositorySettings({}, { issues: "collaborators" });
+    const issue = {
+      state: { id: "R_1", policy: "all" },
+      policy: "collaborators_only",
+    };
+
+    assert.deepEqual(planRepositorySettings(state, settings, issue), [
+      { key: "has_issues", current: false, desired: true },
+      {
+        key: "issue_creation_policy",
+        current: "all",
+        desired: "collaborators_only",
+      },
+    ]);
+  });
+
+  it("leaves Issues alone when the option is left out", () => {
+    const state = { ...buildRepositorySettings(), has_issues: false };
+    const keys = planRepositorySettings(state, buildRepositorySettings()).map(
+      ({ key }) => key,
+    );
+
+    assert.equal(keys.includes("has_issues"), false);
+    assert.equal(keys.includes("issue_creation_policy"), false);
+  });
+
+  it("shows who may open pull requests", () => {
+    const state = {
+      ...buildRepositorySettings(),
+      pull_request_creation_policy: "all",
+    };
+    const settings = buildRepositorySettings(
+      {},
+      { pullRequests: "collaborators" },
+    );
+
+    assert.deepEqual(planRepositorySettings(state, settings), [
+      {
+        key: "pull_request_creation_policy",
+        current: "all",
+        desired: "collaborators_only",
+      },
+    ]);
+  });
+
+  it("shows no issue policy that is already as asked", () => {
+    const settings = buildRepositorySettings();
+    const issue = {
+      state: { id: "R_1", policy: "collaborators_only" },
+      policy: "collaborators_only",
+    };
+
+    assert.deepEqual(planRepositorySettings(settings, settings, issue), []);
+  });
+});
+
+describe("applyRepositorySettings", () => {
+  const settings = buildRepositorySettings({}, { issues: "collaborators" });
+  const recorder = () => {
+    const calls = [];
+    return {
+      calls,
+      request: (method, endpoint, body) => {
+        calls.push([method, endpoint, body]);
+      },
+    };
+  };
+
+  it("restricts who may open issues before it patches the repository", () => {
+    const { calls, request } = recorder();
+    applyRepositorySettings(
+      "owner/repo",
+      settings,
+      { state: { id: "R_1", policy: "all" }, policy: "collaborators_only" },
+      request,
+    );
+
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].slice(0, 2), ["POST", "graphql"]);
+    assert.deepEqual(calls[0][2].variables, {
+      id: "R_1",
+      policy: "COLLABORATORS_ONLY",
+    });
+    assert.deepEqual(calls[1], ["PATCH", "/repos/owner/repo", settings]);
+  });
+
+  it("only patches when the policy is unchanged or not asked for", () => {
+    for (const issue of [
+      {
+        state: { id: "R_1", policy: "collaborators_only" },
+        policy: "collaborators_only",
+      },
+      undefined,
+    ]) {
+      const { calls, request } = recorder();
+      applyRepositorySettings("owner/repo", settings, issue, request);
+      assert.deepEqual(calls, [["PATCH", "/repos/owner/repo", settings]]);
+    }
+  });
+
+  it("sends no patch when the policy cannot be written", () => {
+    const calls = [];
+    const request = (method, endpoint) => {
+      calls.push([method, endpoint]);
+      throw httpError(500, "Server Error");
+    };
+
+    assert.throws(
+      () =>
+        applyRepositorySettings(
+          "owner/repo",
+          settings,
+          { state: { id: "R_1", policy: "all" }, policy: "collaborators_only" },
+          request,
+        ),
+      /Server Error/,
+    );
+    assert.deepEqual(calls, [["POST", "graphql"]]);
+  });
+});
+
+describe("contribution limits", () => {
+  it("maps who may open issues to GitHub's policy", () => {
+    assert.equal(buildIssueCreationPolicy("all"), "all");
+    assert.equal(
+      buildIssueCreationPolicy("collaborators"),
+      "collaborators_only",
+    );
+    assert.equal(buildIssueCreationPolicy("off"), undefined);
+    assert.equal(buildIssueCreationPolicy(undefined), undefined);
+  });
+
+  it("builds the cap on open pull requests", () => {
+    assert.deepEqual(buildPullRequestLimit("off"), { enabled: false });
+    assert.deepEqual(buildPullRequestLimit(3), {
+      enabled: true,
+      max_open_pull_requests: 3,
+    });
   });
 });
 

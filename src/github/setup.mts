@@ -17,7 +17,9 @@ import {
   buildActionsSettings,
   buildCacheRetentionSettings,
   buildDependabotSettings,
+  buildIssueCreationPolicy,
   buildPrivateVulnerabilityReporting,
+  buildPullRequestLimit,
   buildRepositorySettings,
   buildRetentionSettings,
   buildSecurityAndAnalysis,
@@ -28,6 +30,7 @@ import {
   parseArguments,
   planMainProtection,
   planReleaseKey,
+  planRepositorySettings,
   RELEASE_KEY_SECRET,
   RELEASE_KEY_TITLE,
   resolveReviewRules,
@@ -42,11 +45,13 @@ import type {
   CacheRetentionSettings,
   CacheRetentionState,
   DependabotSettings,
+  IssueCreationPlan,
   ObjectDiff,
   PrivateVulnerabilityReportingSettings,
   ReleaseKeyPlan,
   ReleaseKeyState,
   RepositoryMetadata,
+  RepositorySettings,
   RetentionSettings,
   RetentionState,
   SecurityAndAnalysisSettings,
@@ -57,6 +62,12 @@ import type {
 } from "./policy.mts";
 import { api, CommandError, preflight, runCommand } from "./gh.mts";
 import type { ApiRequest, RepositoryRestState } from "./gh.mts";
+import {
+  applyIssueCreationPolicy,
+  applyPullRequestLimit,
+  getIssueCreationPolicy,
+  getPullRequestLimit,
+} from "./contributions.mts";
 import {
   applyLabels,
   diffLabels,
@@ -546,6 +557,24 @@ function applyReleaseKey(
   console.log(`Applied release deploy key: ${RELEASE_KEY_TITLE}`);
 }
 
+/**
+ * Sends the repository settings. A changed policy for who may open issues goes
+ * first: turning Issues on before restricting who may open them would let
+ * anyone open one in between, and keep letting them if the restriction failed.
+ * GitHub takes the policy while Issues are off.
+ */
+export function applyRepositorySettings(
+  repository: string,
+  settings: RepositorySettings,
+  issue: IssueCreationPlan | undefined,
+  request: ApiRequest = api,
+): void {
+  if (issue && issue.state.policy !== issue.policy) {
+    applyIssueCreationPolicy(issue.state, issue.policy, request);
+  }
+  request("PATCH", `/repos/${repository}`, settings);
+}
+
 export async function setupRepository(args: SetupArguments): Promise<void> {
   if (args.mode !== "setup") {
     throw new UsageError("Use repo-kit setup secrets to configure secrets.");
@@ -579,8 +608,29 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
           false,
           readline!,
         );
-    const repositorySettings = buildRepositorySettings(metadataResult.metadata);
-    const repositoryChanges = diffObject(state, repositorySettings);
+    const repositorySettings = buildRepositorySettings(
+      metadataResult.metadata,
+      args,
+    );
+    const issuePolicy = buildIssueCreationPolicy(args.issues);
+    const issue: IssueCreationPlan | undefined = issuePolicy
+      ? { state: getIssueCreationPolicy(repository), policy: issuePolicy }
+      : undefined;
+    const limitSettings =
+      args.maxOpenPullRequests === undefined
+        ? undefined
+        : buildPullRequestLimit(args.maxOpenPullRequests);
+    const limitState =
+      limitSettings && state.visibility === "public"
+        ? getPullRequestLimit(repository)
+        : undefined;
+    const limitChanges =
+      limitSettings && limitState ? diffObject(limitState, limitSettings) : [];
+    const repositoryChanges = planRepositorySettings(
+      state,
+      repositorySettings,
+      issue,
+    );
     const actionsState = getActionsState(repository);
     const shaPinningRequired = Boolean(
       actionsState.permissions.sha_pinning_required,
@@ -624,6 +674,10 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
     );
 
     printDiff("Repository settings", repositoryChanges);
+    if (limitSettings) {
+      if (limitState) printDiff("Pull request limit", limitChanges);
+      else skip("Pull request limit", "Only public repositories offer it.");
+    }
     printDiff(
       "Actions permissions",
       diffObject(actionsState.permissions, actionsSettings.permissions),
@@ -755,7 +809,10 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
         applyCacheRetention(repository, cacheRetentionSettings),
       );
     }
-    api("PATCH", `/repos/${repository}`, repositorySettings);
+    applyRepositorySettings(repository, repositorySettings, issue);
+    if (limitSettings && limitChanges.length > 0) {
+      applyPullRequestLimit(repository, limitSettings);
+    }
     if (secretScanningOffered) {
       skip(
         "Secret scanning",
