@@ -30,9 +30,12 @@ directory named by `REPOSITORY_ROOT`. Commands that reach GitHub use the
 
 ### `setup github`
 
-Applies the repository's settings, after showing every change and asking to
-confirm. You need administrator permission, and the repository needs a `main`
-branch.
+Sets a repository up so that changes reach `main` through pull requests that
+pass CI, workflows run only the actions they use with a read-only token,
+pushed secrets and vulnerable dependencies are caught, and repo-kit's releases
+and `/oc` agents have the repository settings they need. It shows every change
+and asks to confirm before applying any. You need administrator permission,
+and the repository needs a `main` branch.
 
 - Merge methods, features, and default commit titles and bodies
 - GitHub Actions: GitHub-owned actions plus the third-party actions and
@@ -45,10 +48,21 @@ branch.
 - Labels from `.github/labels.yml`, pruning undeclared ones; without the file,
   labels are left as they are
 - A `Protect main` ruleset requiring pull requests and a passing required
-  check, or classic branch protection where rulesets are unavailable
+  check, or classic branch protection where rulesets are unavailable;
+  administrators may bypass it, so `release publish` can push the version bump
+  from a checkout
 - When a workflow reads `secrets.RELEASE_DEPLOY_KEY`: a writable deploy key
   with that secret, which may bypass the ruleset to push the version bump
 - Optionally: description, homepage, topics, and the `/oc` model variables
+
+What GitHub offers depends on the repository's visibility and its owner's
+plan, so setup finds out from GitHub instead of asking. A setting GitHub does
+not offer is shown as skipped with the reason, listed again under `Not applied`
+at the end, and the rest is applied. On a private repository whose owner is on
+GitHub Free, for example, `main` cannot be protected, so setup leaves out the
+protection and the CI run that finds its required check; secret scanning on a
+private repository needs GitHub Secret Protection. Setup never changes the
+plan, billing or visibility.
 
 | Option                    | Default           |                                                          |
 | ------------------------- | ----------------- | -------------------------------------------------------- |

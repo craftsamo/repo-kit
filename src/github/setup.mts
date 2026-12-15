@@ -15,10 +15,8 @@ import { parseModelList } from "../ci/opencode/models.mts";
 import { UsageError } from "../errors.mts";
 import {
   buildActionsSettings,
-  buildBranchProtection,
   buildCacheRetentionSettings,
   buildDependabotSettings,
-  buildMainRuleset,
   buildPrivateVulnerabilityReporting,
   buildRepositorySettings,
   buildRetentionSettings,
@@ -26,6 +24,7 @@ import {
   diffObject,
   MODEL_VARIABLES,
   normalizeSelectedActions,
+  offersSecretScanning,
   parseArguments,
   planReleaseKey,
   RELEASE_KEY_SECRET,
@@ -38,7 +37,6 @@ import type {
   ActionsPermissionsState,
   ActionsSettings,
   ActionsState,
-  BranchProtectionInput,
   CacheRetentionSettings,
   CacheRetentionState,
   DependabotSettings,
@@ -65,6 +63,11 @@ import {
   printLabelDiff,
   readLabels,
 } from "./labels.mts";
+import {
+  applyMainProtection,
+  mainProtectionUnavailable,
+  runRequiredChecks,
+} from "./protection.mts";
 import { repositoryRoot } from "../repository-root.mts";
 
 interface MetadataResult {
@@ -86,44 +89,18 @@ interface TopicsResponse {
   names?: string[];
 }
 
-interface GitRefResponse {
-  object: {
-    sha: string;
-  };
+/** A setting setup leaves out, with the reason it was left out. */
+interface SkippedSetting {
+  title: string;
+  reason: string;
 }
 
-interface WorkflowRunListEntry {
-  databaseId: number;
-}
-
-interface WorkflowJob {
-  name: string;
-  conclusion: string | null;
-}
-
-interface WorkflowRun {
-  headSha: string;
-  conclusion: string | null;
-  jobs: WorkflowJob[];
-}
-
-interface CheckRun {
-  name: string;
-  conclusion: string | null;
-  app?: {
-    id?: number | null;
-    slug?: string;
-  };
-}
-
-interface CheckRunsResponse {
-  check_runs: CheckRun[];
-}
-
-interface RulesetResponse {
-  id: number;
-  name: string;
-  source_type?: string;
+function printNotApplied(skipped: readonly SkippedSetting[]): void {
+  if (skipped.length === 0) return;
+  console.log("\nNot applied");
+  for (const { title, reason } of skipped) {
+    console.log(`  ${title}: ${reason}`);
+  }
 }
 
 async function ask(
@@ -379,34 +356,39 @@ export function getPrivateVulnerabilityReporting(
   }
 }
 
+/** Enables it; returns the reason GitHub refused it, or `undefined` when applied. */
 export function applyPrivateVulnerabilityReporting(
   repository: string,
   request: ApiRequest = api,
-): void {
+): string | undefined {
   try {
     request("PUT", `/repos/${repository}/private-vulnerability-reporting`);
   } catch (error) {
     if (!isHttpStatus(error, 403, 404, 422)) throw error;
-    console.warn(
-      "Private vulnerability reporting could not be enabled for this repository; an organization policy may block it. Skipped.",
-    );
+    return "GitHub refused it; an organization policy may block it.";
   }
+  return undefined;
 }
 
-// Sent apart from the other repository settings: private repositories without
-// GitHub Secret Protection reject it, which must not block the rest of setup.
-function applySecurityAndAnalysis(
+/**
+ * Sent apart from the other repository settings: private repositories without
+ * GitHub Secret Protection reject it, which must not block the rest of setup.
+ * Returns the reason GitHub refused it, or `undefined` when applied.
+ */
+export function applySecurityAndAnalysis(
   repository: string,
   settings: SecurityAndAnalysisSettings,
-): void {
+  request: ApiRequest = api,
+): string | undefined {
   try {
-    api("PATCH", `/repos/${repository}`, { security_and_analysis: settings });
+    request("PATCH", `/repos/${repository}`, {
+      security_and_analysis: settings,
+    });
   } catch (error) {
     if (!isHttpStatus(error, 403, 404, 422)) throw error;
-    console.warn(
-      "Secret scanning is unavailable for this repository (private repositories need GitHub Secret Protection); skipped.",
-    );
+    return "GitHub refused it; private repositories need GitHub Secret Protection.";
   }
+  return undefined;
 }
 
 function applyRetention(repository: string, settings: RetentionSettings): void {
@@ -417,13 +399,10 @@ function applyRetention(repository: string, settings: RetentionSettings): void {
   );
 }
 
-const CACHE_RETENTION_BILLING_WARNING_READ =
-  "Actions cache retention cannot be read: GitHub requires a payment method on the repository owner's account for this setting (HTTP 402); skipped.";
+const CACHE_RETENTION_PAYMENT_METHOD =
+  "GitHub requires a payment method on the repository owner's account for this setting (HTTP 402)";
 
-const cacheRetentionBillingWarningWrite = (days: number): string =>
-  `Actions cache retention could not be set to ${days} days: GitHub requires a payment method on the repository owner's account for this setting (HTTP 402). Kept the current value.`;
-
-/** The Actions cache retention as read, or the warning that explains why it was skipped. */
+/** The Actions cache retention as read, or the reason it was skipped. */
 export type CacheRetentionRead =
   { state: CacheRetentionState } | { unavailable: string };
 
@@ -443,26 +422,26 @@ export function getCacheRetentionState(
     };
   } catch (error) {
     if (isHttpStatus(error, 402)) {
-      return { unavailable: CACHE_RETENTION_BILLING_WARNING_READ };
+      return { unavailable: `${CACHE_RETENTION_PAYMENT_METHOD}.` };
     }
     if (isHttpStatus(error, 403, 404)) {
-      return {
-        unavailable:
-          "Actions cache retention cannot be read for this repository; skipped.",
-      };
+      return { unavailable: "It cannot be read for this repository." };
     }
     throw error;
   }
 }
 
-// An organization or enterprise may cap cache retention below setup's
-// value, or GitHub may require a payment method on the account (402); keep the
-// current value instead of stopping setup.
+/**
+ * An organization or enterprise may cap cache retention below setup's
+ * value, or GitHub may require a payment method on the account (402); keep the
+ * current value instead of stopping setup. Returns the reason it was kept, or
+ * `undefined` when applied.
+ */
 export function applyCacheRetention(
   repository: string,
   settings: CacheRetentionSettings,
   request: ApiRequest = api,
-): void {
+): string | undefined {
   try {
     request(
       "PUT",
@@ -471,172 +450,12 @@ export function applyCacheRetention(
     );
   } catch (error) {
     if (isHttpStatus(error, 402)) {
-      console.warn(
-        cacheRetentionBillingWarningWrite(settings.max_cache_retention_days),
-      );
-      return;
+      return `${CACHE_RETENTION_PAYMENT_METHOD}; the current value stays.`;
     }
     if (!isHttpStatus(error, 400, 403, 422)) throw error;
-    console.warn(
-      `Actions cache retention could not be set to ${settings.max_cache_retention_days} days; an organization or enterprise policy may cap it. Kept the current value.`,
-    );
+    return `It could not be set to ${settings.max_cache_retention_days} days; an organization or enterprise policy may cap it. The current value stays.`;
   }
-}
-
-const delay = (milliseconds: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, milliseconds));
-
-async function runRequiredChecks(
-  repository: string,
-  { requiredCheck, ciWorkflow }: SetupArguments,
-): Promise<number> {
-  const headSha = api<GitRefResponse>(
-    "GET",
-    `/repos/${repository}/git/ref/heads/main`,
-  )!.object.sha;
-  const existingRuns = JSON.parse(
-    runCommand("gh", [
-      "run",
-      "list",
-      "--repo",
-      repository,
-      "--workflow",
-      ciWorkflow,
-      "--event",
-      "workflow_dispatch",
-      "--branch",
-      "main",
-      "--limit",
-      "20",
-      "--json",
-      "databaseId",
-    ]),
-  ) as WorkflowRunListEntry[];
-  const existingRunIds = new Set(
-    existingRuns.map(({ databaseId }) => databaseId),
-  );
-  runCommand("gh", [
-    "workflow",
-    "run",
-    ciWorkflow,
-    "--repo",
-    repository,
-    "--ref",
-    "main",
-  ]);
-
-  let run: WorkflowRunListEntry | undefined;
-  for (let attempt = 0; attempt < 15; attempt += 1) {
-    await delay(2_000);
-    const runs = JSON.parse(
-      runCommand("gh", [
-        "run",
-        "list",
-        "--repo",
-        repository,
-        "--workflow",
-        ciWorkflow,
-        "--event",
-        "workflow_dispatch",
-        "--branch",
-        "main",
-        "--limit",
-        "5",
-        "--json",
-        "databaseId",
-      ]),
-    ) as WorkflowRunListEntry[];
-    run = runs.find(({ databaseId }) => !existingRunIds.has(databaseId));
-    if (run) break;
-  }
-
-  if (!run) {
-    throw new Error(`Could not find the dispatched ${ciWorkflow} run.`);
-  }
-  runCommand(
-    "gh",
-    [
-      "run",
-      "watch",
-      String(run.databaseId),
-      "--repo",
-      repository,
-      "--exit-status",
-    ],
-    { inherit: true },
-  );
-  const completedRun = JSON.parse(
-    runCommand("gh", [
-      "run",
-      "view",
-      String(run.databaseId),
-      "--repo",
-      repository,
-      "--json",
-      "headSha,conclusion,jobs",
-    ]),
-  ) as WorkflowRun;
-  const requiredJob = completedRun.jobs.find(
-    ({ name }) => name === requiredCheck,
-  );
-  if (
-    completedRun.headSha !== headSha ||
-    completedRun.conclusion !== "success" ||
-    requiredJob?.conclusion !== "success"
-  ) {
-    throw new Error(
-      `${ciWorkflow} must report a successful '${requiredCheck}' job for the current main commit.`,
-    );
-  }
-  const checkRuns = api<CheckRunsResponse>(
-    "GET",
-    `/repos/${repository}/commits/${headSha}/check-runs?per_page=100`,
-  )!.check_runs;
-  const checkRun = checkRuns.find(
-    (check) =>
-      check.name === requiredCheck &&
-      check.conclusion === "success" &&
-      check.app?.slug === "github-actions",
-  );
-  if (!checkRun?.app?.id) {
-    throw new Error(
-      `Could not resolve the GitHub Actions App for '${requiredCheck}'.`,
-    );
-  }
-  return checkRun.app.id;
-}
-
-function applyBranchProtection(
-  repository: string,
-  integrationId: number,
-  requiredCheck: string,
-): void {
-  let current: BranchProtectionInput = {};
-  try {
-    current = api<BranchProtectionInput>(
-      "GET",
-      `/repos/${repository}/branches/main/protection`,
-    )!;
-  } catch (error) {
-    if (!(error instanceof CommandError) || error.httpStatus !== 404)
-      throw error;
-  }
-  api(
-    "PUT",
-    `/repos/${repository}/branches/main/protection`,
-    buildBranchProtection(current, integrationId, requiredCheck),
-  );
-}
-
-// A ruleset the API rejects as invalid is a mistake in the desired ruleset,
-// not a sign that Rulesets are unavailable, so it is not a reason to fall
-// back to classic branch protection.
-function isRulesetUnavailable(error: unknown): boolean {
-  return (
-    error instanceof CommandError &&
-    [403, 404, 422].includes(error.httpStatus) &&
-    !error.stderr.includes("Validation Failed")
-  );
+  return undefined;
 }
 
 function getReleaseKeyState(repository: string): ReleaseKeyState {
@@ -713,41 +532,6 @@ function applyReleaseKey(
   console.log(`Applied release deploy key: ${RELEASE_KEY_TITLE}`);
 }
 
-function applyMainProtection(
-  repository: string,
-  integrationId: number,
-  requiredCheck: string,
-  releaseKey: boolean,
-): void {
-  const desired = buildMainRuleset(integrationId, {
-    requiredCheck,
-    releaseKey,
-  });
-  try {
-    const rulesets = api<RulesetResponse[]>(
-      "GET",
-      `/repos/${repository}/rulesets?includes_parents=false&targets=branch`,
-    )!;
-    const current = rulesets.find(
-      (ruleset) =>
-        ruleset.name === REPOSITORY_RULESET_NAME &&
-        ruleset.source_type === "Repository",
-    );
-    if (current) {
-      api("PUT", `/repos/${repository}/rulesets/${current.id}`, desired);
-    } else {
-      api("POST", `/repos/${repository}/rulesets`, desired);
-    }
-    console.log(`Applied ruleset: ${REPOSITORY_RULESET_NAME}`);
-  } catch (error) {
-    if (!isRulesetUnavailable(error)) throw error;
-    console.warn(
-      "Rulesets are unavailable; applying classic branch protection.",
-    );
-    applyBranchProtection(repository, integrationId, requiredCheck);
-  }
-}
-
 export async function setupRepository(args: SetupArguments): Promise<void> {
   if (args.mode !== "setup") {
     throw new UsageError("Use repo-kit setup secrets to configure secrets.");
@@ -759,6 +543,12 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
   const readline: Interface | undefined = needsReadline
     ? createInterface({ input: process.stdin, output: process.stdout })
     : undefined;
+  const skipped: SkippedSetting[] = [];
+  const skip = (title: string, reason: string | undefined): void => {
+    if (reason === undefined) return;
+    skipped.push({ title, reason });
+    console.log(`\n${title}\n  Skipped: ${reason}`);
+  };
 
   try {
     console.log(`Target repository: ${repository}`);
@@ -794,6 +584,7 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
       "state" in cacheRetention ? buildCacheRetentionSettings() : undefined;
     const securityState = (state.security_and_analysis ??
       {}) as SecurityAndAnalysisState;
+    const secretScanningOffered = offersSecretScanning(securityState);
     const securitySettings = buildSecurityAndAnalysis();
     const dependabotState = getDependabotState(repository);
     const dependabotSettings = buildDependabotSettings({ securityUpdates });
@@ -810,6 +601,10 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
       ? getReleaseKeyState(repository)
       : undefined;
     const releaseKeyPlan = releaseKeyState && planReleaseKey(releaseKeyState);
+    const protectionUnavailable = mainProtectionUnavailable(
+      repository,
+      state.visibility,
+    );
 
     printDiff("Repository settings", repositoryChanges);
     printDiff(
@@ -833,8 +628,9 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
         diffObject(retentionState, retentionSettings),
       );
     } else {
-      console.warn(
-        "\nArtifact and log retention cannot be read for this repository; skipped.",
+      skip(
+        "Artifact and log retention",
+        "It cannot be read for this repository.",
       );
     }
     if ("state" in cacheRetention) {
@@ -843,9 +639,16 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
         diffObject(cacheRetention.state, buildCacheRetentionSettings()),
       );
     } else {
-      console.warn(`\n${cacheRetention.unavailable}`);
+      skip("Actions cache retention", cacheRetention.unavailable);
     }
-    printDiff("Secret scanning", diffObject(securityState, securitySettings));
+    if (secretScanningOffered) {
+      printDiff("Secret scanning", diffObject(securityState, securitySettings));
+    } else {
+      skip(
+        "Secret scanning",
+        "GitHub does not offer it for this repository; private repositories need GitHub Secret Protection.",
+      );
+    }
     printDiff("Dependabot", diffObject(dependabotState, dependabotSettings));
     if (reportingSettings) {
       printDiff(
@@ -853,8 +656,9 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
         diffObject(reportingState, reportingSettings),
       );
     } else {
-      console.log(
-        "\nPrivate vulnerability reporting\n  Only public repositories offer it; skipped.",
+      skip(
+        "Private vulnerability reporting",
+        "Only public repositories offer it.",
       );
     }
     if (metadataResult.topics) {
@@ -882,10 +686,14 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
         `\nRelease deploy key\n  No workflow reads ${RELEASE_KEY_SECRET}; not created.`,
       );
     }
-    console.log(`\nMain protection: ${REPOSITORY_RULESET_NAME}`);
-    console.log(
-      `Required status check: ${args.requiredCheck} (${args.ciWorkflow})`,
-    );
+    if (protectionUnavailable === undefined) {
+      console.log(`\nMain protection: ${REPOSITORY_RULESET_NAME}`);
+      console.log(
+        `Required status check: ${args.requiredCheck} (${args.ciWorkflow})`,
+      );
+    } else {
+      skip("Main protection", protectionUnavailable);
+    }
     if (shaPinningRequired) {
       console.warn(
         "Existing SHA pinning is enabled. Setup will not disable it, but workflows that use actions by tag must pin them before workflows can run.",
@@ -893,6 +701,7 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
     }
 
     if (args.dryRun) {
+      printNotApplied(skipped);
       console.log("\nDry run complete. No changes were applied.");
       return;
     }
@@ -914,13 +723,24 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
     applyActionsSettings(repository, actionsSettings);
     if (retentionSettings) applyRetention(repository, retentionSettings);
     if (cacheRetentionSettings) {
-      applyCacheRetention(repository, cacheRetentionSettings);
+      skip(
+        "Actions cache retention",
+        applyCacheRetention(repository, cacheRetentionSettings),
+      );
     }
     api("PATCH", `/repos/${repository}`, repositorySettings);
-    applySecurityAndAnalysis(repository, securitySettings);
+    if (secretScanningOffered) {
+      skip(
+        "Secret scanning",
+        applySecurityAndAnalysis(repository, securitySettings),
+      );
+    }
     applyDependabot(repository, dependabotState, dependabotSettings);
     if (reportingSettings && reportingState && !reportingState.enabled) {
-      applyPrivateVulnerabilityReporting(repository);
+      skip(
+        "Private vulnerability reporting",
+        applyPrivateVulnerabilityReporting(repository),
+      );
     }
     if (metadataResult.topics) {
       api("PUT", `/repos/${repository}/topics`, {
@@ -942,13 +762,16 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
     if (releaseKeyPlan && releaseKeyState) {
       applyReleaseKey(repository, releaseKeyPlan, releaseKeyState);
     }
-    const integrationId = await runRequiredChecks(repository, args);
-    applyMainProtection(
-      repository,
-      integrationId,
-      args.requiredCheck,
-      releaseKey,
-    );
+    if (protectionUnavailable === undefined) {
+      const integrationId = await runRequiredChecks(repository, args);
+      applyMainProtection(
+        repository,
+        integrationId,
+        args.requiredCheck,
+        releaseKey,
+      );
+    }
+    printNotApplied(skipped);
     console.log("\nGitHub repository setup completed.");
   } finally {
     readline?.close();
