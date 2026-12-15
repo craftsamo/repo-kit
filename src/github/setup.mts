@@ -62,7 +62,11 @@ import {
   printLabelDiff,
   readLabels,
 } from "./labels.mts";
-import { applyMainProtection, runRequiredChecks } from "./protection.mts";
+import {
+  applyMainProtection,
+  mainProtectionUnavailable,
+  runRequiredChecks,
+} from "./protection.mts";
 import { repositoryRoot } from "../repository-root.mts";
 
 interface MetadataResult {
@@ -577,6 +581,10 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
       ? getReleaseKeyState(repository)
       : undefined;
     const releaseKeyPlan = releaseKeyState && planReleaseKey(releaseKeyState);
+    const protectionUnavailable = mainProtectionUnavailable(
+      repository,
+      state.visibility,
+    );
 
     printDiff("Repository settings", repositoryChanges);
     printDiff(
@@ -649,10 +657,14 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
         `\nRelease deploy key\n  No workflow reads ${RELEASE_KEY_SECRET}; not created.`,
       );
     }
-    console.log(`\nMain protection: ${REPOSITORY_RULESET_NAME}`);
-    console.log(
-      `Required status check: ${args.requiredCheck} (${args.ciWorkflow})`,
-    );
+    if (protectionUnavailable === undefined) {
+      console.log(`\nMain protection: ${REPOSITORY_RULESET_NAME}`);
+      console.log(
+        `Required status check: ${args.requiredCheck} (${args.ciWorkflow})`,
+      );
+    } else {
+      console.log(`\nMain protection\n  Skipped: ${protectionUnavailable}`);
+    }
     if (shaPinningRequired) {
       console.warn(
         "Existing SHA pinning is enabled. Setup will not disable it, but workflows that use actions by tag must pin them before workflows can run.",
@@ -709,13 +721,15 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
     if (releaseKeyPlan && releaseKeyState) {
       applyReleaseKey(repository, releaseKeyPlan, releaseKeyState);
     }
-    const integrationId = await runRequiredChecks(repository, args);
-    applyMainProtection(
-      repository,
-      integrationId,
-      args.requiredCheck,
-      releaseKey,
-    );
+    if (protectionUnavailable === undefined) {
+      const integrationId = await runRequiredChecks(repository, args);
+      applyMainProtection(
+        repository,
+        integrationId,
+        args.requiredCheck,
+        releaseKey,
+      );
+    }
     console.log("\nGitHub repository setup completed.");
   } finally {
     readline?.close();

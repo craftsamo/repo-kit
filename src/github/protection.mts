@@ -5,6 +5,7 @@ import {
 } from "./policy.mts";
 import type { BranchProtectionInput, SetupArguments } from "./policy.mts";
 import { api, CommandError, runCommand } from "./gh.mts";
+import type { ApiRequest } from "./gh.mts";
 
 interface GitRefResponse {
   object: {
@@ -200,6 +201,54 @@ function isRulesetUnavailable(error: unknown): boolean {
     [403, 404, 422].includes(error.httpStatus) &&
     !error.stderr.includes("Validation Failed")
   );
+}
+
+/**
+ * Explain why main cannot be protected, or return undefined when it can.
+ *
+ * GitHub answers 403 to reading both rulesets and classic branch protection of
+ * a private repository whose owner's plan offers neither, and its message says
+ * how to get them. Read before anything changes, so setup can leave out main
+ * protection and the CI run that finds its required check.
+ */
+export function mainProtectionUnavailable(
+  repository: string,
+  visibility: unknown,
+  request: ApiRequest = api,
+): string | undefined {
+  let rulesetsRefused = false;
+  try {
+    request(
+      "GET",
+      `/repos/${repository}/rulesets?includes_parents=false&targets=branch`,
+    );
+    return undefined;
+  } catch (error) {
+    if (!isRulesetUnavailable(error)) throw error;
+    rulesetsRefused = error instanceof CommandError && error.httpStatus === 403;
+  }
+  try {
+    request("GET", `/repos/${repository}/branches/main/protection`);
+    return undefined;
+  } catch (error) {
+    if (error instanceof CommandError && error.httpStatus === 404) {
+      return undefined;
+    }
+    // Only a 403 to both reads is the plan's limit; any other pair of
+    // answers is an error setup does not know how to get past.
+    if (
+      rulesetsRefused &&
+      error instanceof CommandError &&
+      error.httpStatus === 403 &&
+      visibility !== "public"
+    ) {
+      return (
+        error.apiMessage ||
+        "GitHub refused both rulesets and branch protection for this repository (HTTP 403)."
+      );
+    }
+    throw error;
+  }
 }
 
 export function applyMainProtection(

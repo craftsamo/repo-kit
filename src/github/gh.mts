@@ -7,6 +7,7 @@ export interface CommandErrorFields {
   status: number | null | undefined;
   stderr: string;
   httpStatus: number;
+  apiMessage: string;
 }
 
 export type ApiMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -44,6 +45,11 @@ export class CommandError extends Error implements CommandErrorFields {
   status: number | null | undefined;
   stderr: string;
   httpStatus: number;
+  /**
+   * The message GitHub's API answered with, as gh prints it
+   * (`gh: <message> (HTTP <status>)`); empty when gh printed none.
+   */
+  apiMessage: string;
 
   constructor(command: string, error: unknown) {
     const details =
@@ -57,6 +63,7 @@ export class CommandError extends Error implements CommandErrorFields {
     this.status = details.status as number | null | undefined;
     this.stderr = stderr;
     this.httpStatus = Number(stderr.match(/HTTP (\d{3})/)?.[1]);
+    this.apiMessage = stderr.match(/^gh: (.*) \(HTTP \d{3}\)$/m)?.[1] ?? "";
   }
 }
 

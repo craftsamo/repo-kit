@@ -18,6 +18,20 @@ describe("CommandError", () => {
     assert.equal(error.message, "gh: Not Found (HTTP 404)");
     assert.ok(Number.isNaN(new CommandError("gh", {}).httpStatus));
   });
+
+  it("keeps the message GitHub answered with", () => {
+    const sentence =
+      "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+
+    assert.equal(httpError(403, sentence).apiMessage, sentence);
+    assert.equal(
+      new CommandError("gh api", {
+        stderr: "gh: Validation Failed (HTTP 422)\nInvalid property",
+      }).apiMessage,
+      "Validation Failed",
+    );
+    assert.equal(new CommandError("gh", {}).apiMessage, "");
+  });
 });
 
 describe("deployment environments", () => {
