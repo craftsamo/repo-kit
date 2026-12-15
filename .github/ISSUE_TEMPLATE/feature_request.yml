@@ -25,9 +25,3 @@ body:
     attributes:
       label: What you tried instead
       description: Workarounds, or other ways repo-kit could solve it.
-  - type: checkboxes
-    id: contribution
-    attributes:
-      label: Contribution
-      options:
-        - label: I would like to open the pull request for this.
