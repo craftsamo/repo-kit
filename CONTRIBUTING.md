@@ -9,12 +9,15 @@ are in [AGENTS.md](AGENTS.md), which AI coding agents read too.
 - Search the [issues](https://github.com/craftsamo/repo-kit/issues) and
   [pull requests](https://github.com/craftsamo/repo-kit/pulls?q=is%3Apr)
   first, closed ones included.
+- Only collaborators open pull requests here. Report a bug or propose a change
+  in an issue instead, and a collaborator takes it from there.
 - Open an issue before adding a command, an option or a workflow input.
   Everything repo-kit adds becomes something every repository that uses it
   can pass, and repo-kit keeps that surface small: a value goes in only when
   repositories really differ on it, and it gets a default most of them can
   keep.
-- A fix for a bug or a documentation error can go straight to a pull request.
+- A collaborator's fix for a bug or a documentation error can go straight to a
+  pull request.
 - Report a vulnerability privately, as [SECURITY.md](SECURITY.md) describes,
   not in an issue or a pull request.
 
