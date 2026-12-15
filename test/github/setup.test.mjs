@@ -14,6 +14,7 @@ import {
   diffObject,
   MODEL_VARIABLES,
   normalizeSelectedActions,
+  offersSecretScanning,
   parseArguments,
   planReleaseKey,
   PROVIDER_SECRETS,
@@ -26,6 +27,7 @@ import {
   applyActionsSettings,
   applyCacheRetention,
   applyPrivateVulnerabilityReporting,
+  applySecurityAndAnalysis,
   getCacheRetentionState,
   getPrivateVulnerabilityReporting,
   run,
@@ -286,19 +288,33 @@ jobs:
     );
   });
 
-  it("keeps the cache retention when the account needs a payment method", (t) => {
-    const warn = t.mock.method(console, "warn", () => {});
-    applyCacheRetention("owner/repo", buildCacheRetentionSettings(), () => {
-      throw httpError(402, "Payment Required");
-    });
-    assert.match(warn.mock.calls[0].arguments[0], /payment method/);
-    assert.doesNotMatch(warn.mock.calls[0].arguments[0], /may cap it/);
+  it("applies the cache retention", () => {
+    assert.equal(
+      applyCacheRetention(
+        "owner/repo",
+        buildCacheRetentionSettings(),
+        () => {},
+      ),
+      undefined,
+    );
   });
 
-  it("keeps the cache retention an organization caps lower", (t) => {
-    const warn = t.mock.method(console, "warn", () => {});
+  it("keeps the cache retention when the account needs a payment method", () => {
+    const reason = applyCacheRetention(
+      "owner/repo",
+      buildCacheRetentionSettings(),
+      () => {
+        throw httpError(402, "Payment Required");
+      },
+    );
+    assert.match(reason, /payment method/);
+    assert.match(reason, /current value stays/);
+    assert.doesNotMatch(reason, /may cap it/);
+  });
+
+  it("keeps the cache retention an organization caps lower", () => {
     const calls = [];
-    applyCacheRetention(
+    const reason = applyCacheRetention(
       "owner/repo",
       buildCacheRetentionSettings(),
       (method, endpoint, body) => {
@@ -313,7 +329,7 @@ jobs:
         { max_cache_retention_days: 3 },
       ],
     ]);
-    assert.match(warn.mock.calls[0].arguments[0], /may cap it/);
+    assert.match(reason, /may cap it/);
   });
 
   it("stops on other cache retention errors", () => {
@@ -409,22 +425,82 @@ describe("security settings", () => {
     );
   });
 
-  it("enables private vulnerability reporting", (t) => {
+  it("tells which repositories offer secret scanning", () => {
+    assert.equal(
+      offersSecretScanning({ secret_scanning: { status: "enabled" } }),
+      true,
+    );
+    assert.equal(
+      offersSecretScanning({ secret_scanning: { status: "disabled" } }),
+      true,
+    );
+    assert.equal(offersSecretScanning(null), false);
+    assert.equal(offersSecretScanning(undefined), false);
+    assert.equal(offersSecretScanning({}), false);
+    assert.equal(
+      offersSecretScanning({
+        dependabot_security_updates: { status: "enabled" },
+      }),
+      false,
+    );
+  });
+
+  it("applies secret scanning or returns why GitHub refused it", () => {
     const calls = [];
-    applyPrivateVulnerabilityReporting("owner/repo", (method, endpoint) => {
-      calls.push([method, endpoint]);
-    });
+    assert.equal(
+      applySecurityAndAnalysis(
+        "owner/repo",
+        buildSecurityAndAnalysis(),
+        (method, endpoint, body) => {
+          calls.push([method, endpoint, body]);
+        },
+      ),
+      undefined,
+    );
+    assert.deepEqual(calls, [
+      [
+        "PATCH",
+        "/repos/owner/repo",
+        { security_and_analysis: buildSecurityAndAnalysis() },
+      ],
+    ]);
+
+    assert.match(
+      applySecurityAndAnalysis("owner/repo", buildSecurityAndAnalysis(), () => {
+        throw httpError(422, "Unprocessable Entity");
+      }),
+      /Secret Protection/,
+    );
+    assert.throws(
+      () =>
+        applySecurityAndAnalysis(
+          "owner/repo",
+          buildSecurityAndAnalysis(),
+          () => {
+            throw httpError(500, "Server Error");
+          },
+        ),
+      /Server Error/,
+    );
+  });
+
+  it("enables private vulnerability reporting", () => {
+    const calls = [];
+    assert.equal(
+      applyPrivateVulnerabilityReporting("owner/repo", (method, endpoint) => {
+        calls.push([method, endpoint]);
+      }),
+      undefined,
+    );
     assert.deepEqual(calls, [
       ["PUT", "/repos/owner/repo/private-vulnerability-reporting"],
     ]);
 
-    const warn = t.mock.method(console, "warn", () => {});
-    applyPrivateVulnerabilityReporting("owner/repo", () => {
-      throw httpError(422, "Unprocessable Entity");
-    });
     assert.match(
-      warn.mock.calls[0].arguments[0],
-      /Private vulnerability reporting could not be enabled/,
+      applyPrivateVulnerabilityReporting("owner/repo", () => {
+        throw httpError(422, "Unprocessable Entity");
+      }),
+      /organization policy/,
     );
 
     assert.throws(

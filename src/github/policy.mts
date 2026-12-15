@@ -123,6 +123,17 @@ export type SecurityAndAnalysisState = Partial<
   Record<keyof SecurityAndAnalysisSettings, Partial<FeatureStatus>>
 >;
 
+/**
+ * Whether GitHub offers secret scanning for the repository. GitHub leaves it
+ * out of `security_and_analysis` where it does not offer it, as on a private
+ * repository without GitHub Secret Protection.
+ */
+export function offersSecretScanning(
+  state: SecurityAndAnalysisState | null | undefined,
+): boolean {
+  return state?.secret_scanning !== undefined;
+}
+
 export interface DependabotSettings {
   vulnerability_alerts: boolean;
   security_updates: boolean;
