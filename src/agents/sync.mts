@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -13,6 +12,7 @@ import {
 import path from "node:path";
 
 import { UsageError } from "../errors.mts";
+import { CommandError, runCommand } from "../github/gh.mts";
 import { assetPath } from "../package-root.mts";
 import { repositoryRoot } from "../repository-root.mts";
 import {
@@ -247,25 +247,31 @@ export function linkSkills(root: string, result: SyncResult): void {
 }
 
 /**
- * Replace the managed block of the repository's info/exclude with the
- * generated paths. The file is the repository's own ignore list that is not
- * committed, so the repository needs no change when repo-kit adds a file.
+ * The repository's info/exclude file, or undefined when git fails. It doubles
+ * as the check that root is inside a git repository.
  */
-export function updateExclude(
-  root: string,
-  paths: string[],
-): string | undefined {
-  let file: string;
+export function excludeFile(root: string): string | undefined {
   try {
-    file = execFileSync("git", ["rev-parse", "--git-path", "info/exclude"], {
-      cwd: root,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-  } catch {
-    return undefined;
+    const output = runCommand("git", [
+      "-C",
+      root,
+      "rev-parse",
+      "--git-path",
+      "info/exclude",
+    ]);
+    return path.resolve(root, output);
+  } catch (error) {
+    if (error instanceof CommandError) return undefined;
+    throw error;
   }
-  file = path.resolve(root, file);
+}
+
+/**
+ * Replace the managed block of the exclude file with the generated paths. The
+ * file is the repository's own ignore list that is not committed, so the
+ * repository needs no change when repo-kit adds a file.
+ */
+export function updateExclude(file: string, paths: string[]): void {
   const current = existsSync(file) ? readFileSync(file, "utf8") : "";
   const begin = current.indexOf(EXCLUDE_BEGIN);
   const end = current.indexOf(EXCLUDE_END, begin);
@@ -286,16 +292,23 @@ export function updateExclude(
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, next);
   }
-  return file;
 }
 
+/**
+ * Sync the agents and skills into root. It does nothing outside a git
+ * repository, e.g. when a prepare script runs during npm pack without .git.
+ */
 export function sync(root: string): SyncResult {
+  const file = excludeFile(root);
+  if (file === undefined) {
+    return { generated: [], log: ["skipped: not in a git repository"] };
+  }
   const result: SyncResult = { generated: [], log: [] };
   installAgents(root, result);
   installSkills(root, result);
   convertAgents(root, result);
   linkSkills(root, result);
-  updateExclude(root, result.generated);
+  updateExclude(file, result.generated);
   return result;
 }
 
