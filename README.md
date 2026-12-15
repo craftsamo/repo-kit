@@ -48,9 +48,9 @@ and the repository needs a `main` branch.
 - Labels from `.github/labels.yml`, pruning undeclared ones; without the file,
   labels are left as they are
 - A `Protect main` ruleset requiring pull requests and a passing required
-  check, or classic branch protection where rulesets are unavailable;
-  administrators may bypass it, so `release publish` can push the version bump
-  from a checkout
+  check, or classic branch protection where rulesets are unavailable; by
+  default a pull request needs no approval and administrators may bypass the
+  rules, so `release publish` can push the version bump from a checkout
 - When a workflow reads `secrets.RELEASE_DEPLOY_KEY`: a writable deploy key
   with that secret, which may bypass the ruleset to push the version bump
 - Optionally: description, homepage, topics, and the `/oc` model variables
@@ -64,14 +64,42 @@ protection and the CI run that finds its required check; secret scanning on a
 private repository needs GitHub Secret Protection. Setup never changes the
 plan, billing or visibility.
 
-| Option                    | Default           |                                                          |
-| ------------------------- | ----------------- | -------------------------------------------------------- |
-| `--required-check <name>` | `Required checks` | The job every pull request into `main` must pass         |
-| `--ci-workflow <file>`    | `tests.yml`       | The workflow that runs it; setup runs it once to find it |
-| `--repo <owner/name>`     | the `gh` remote   | The repository to set up                                 |
-| `--defaults`              |                   | Skip the optional questions                              |
-| `--dry-run`               |                   | Show the changes without applying them                   |
-| `--yes`                   |                   | Apply without asking                                     |
+| Option                          | Default             |                                                                                |
+| ------------------------------- | ------------------- | ------------------------------------------------------------------------------ |
+| `--required-check <name>`       | `Required checks`   | The job every pull request into `main` must pass                               |
+| `--ci-workflow <file>`          | `tests.yml`         | The workflow that runs it; setup runs it once to find it                       |
+| `--required-approvals <n>`      | kept, else `0`      | Approving reviews a pull request into `main` needs, 0 to 6                     |
+| `--code-owner-review <on\|off>` | kept, else `off`    | Whether code owners must approve the files they own                            |
+| `--admin-bypass <mode>`         | kept, else `always` | How far administrators get past the rules: `always`, `pull-request` or `never` |
+| `--repo <owner/name>`           | the `gh` remote     | The repository to set up                                                       |
+| `--defaults`                    |                     | Skip the optional questions                                                    |
+| `--dry-run`                     |                     | Show the changes without applying them                                         |
+| `--yes`                         |                     | Apply without asking                                                           |
+
+The defaults suit a repository with one maintainer, since GitHub never lets
+authors approve their own pull requests. A repository that several people
+maintain can ask for reviews with the last three options. Each one left out
+keeps what the `Protect main` ruleset already has, changes made on GitHub
+included, so a later run does not undo them; so do the pull request settings
+setup does not choose, such as dismissing stale approvals or required team
+reviewers.
+
+- With one or more required approvals, the last push must also be approved by
+  someone other than whoever pushed it.
+- With code owner review on and `* @you` in a `CODEOWNERS` file, every pull
+  request needs your approval; your own pull requests then need another code
+  owner, or a bypass. Setup says so when the repository has no `CODEOWNERS`.
+- `always` lets administrators push to `main` and merge any pull request.
+  `pull-request` lets them merge a pull request past the rules, which GitHub
+  records, but never push directly. `never` holds them to the rules. With
+  either of the last two, `release publish` and `release sync` from a checkout
+  cannot push the version bump: publish from the release workflow, whose
+  deploy key may still push. The bypass list holds only administrators and
+  that deploy key; anyone else added to it on GitHub is removed.
+
+Classic branch protection keeps the stricter of its current settings and the
+options, and holds administrators to the rules for `pull-request` as for
+`never`, since it has no bypass through pull requests.
 
 ### `setup community`
 
