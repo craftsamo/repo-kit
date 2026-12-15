@@ -22,9 +22,14 @@ import { markInstalled, sync } from "../../src/agents/sync.mts";
 const kitAgents = readdirSync(assetPath("agents"));
 const kitSkills = readdirSync(assetPath("skills"));
 
-function repository(t) {
+function directory(t) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agents-sync-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function repository(t) {
+  const root = directory(t);
   execFileSync("git", ["init", "--quiet"], { cwd: root });
   return root;
 }
@@ -43,6 +48,23 @@ describe("markInstalled", () => {
 });
 
 describe("sync", () => {
+  it("writes nothing outside a git repository", (t) => {
+    const root = directory(t);
+    // Keep git from finding a repository above the temporary directory.
+    const previous = process.env.GIT_CEILING_DIRECTORIES;
+    process.env.GIT_CEILING_DIRECTORIES = path.dirname(root);
+    t.after(() => {
+      if (previous === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = previous;
+    });
+
+    assert.deepEqual(sync(root), {
+      generated: [],
+      log: ["skipped: not in a git repository"],
+    });
+    assert.deepEqual(readdirSync(root), []);
+  });
+
   it("installs repo-kit's agents and skills and converts them", (t) => {
     const root = repository(t);
     sync(root);
