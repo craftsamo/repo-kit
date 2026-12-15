@@ -21,17 +21,15 @@ import {
   buildRepositorySettings,
   buildRetentionSettings,
   buildSecurityAndAnalysis,
-  describeMainRuleset,
-  describeReviewRules,
   diffObject,
   MODEL_VARIABLES,
   normalizeSelectedActions,
   offersSecretScanning,
   parseArguments,
+  planMainProtection,
   planReleaseKey,
   RELEASE_KEY_SECRET,
   RELEASE_KEY_TITLE,
-  REPOSITORY_RULESET_NAME,
   resolveReviewRules,
   reviewRulesOf,
   usesReleaseKey,
@@ -69,8 +67,7 @@ import {
 } from "./labels.mts";
 import {
   applyMainProtection,
-  getMainRuleset,
-  mainProtectionUnavailable,
+  readMainProtection,
   runRequiredChecks,
 } from "./protection.mts";
 import { repositoryRoot } from "../repository-root.mts";
@@ -618,16 +615,13 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
       ? getReleaseKeyState(repository)
       : undefined;
     const releaseKeyPlan = releaseKeyState && planReleaseKey(releaseKeyState);
-    const protectionUnavailable = mainProtectionUnavailable(
-      repository,
-      state.visibility,
+    const protection = readMainProtection(repository, state.visibility);
+    const review = resolveReviewRules(
+      args,
+      reviewRulesOf(
+        protection.kind === "ruleset" ? protection.ruleset : undefined,
+      ),
     );
-    const mainRuleset =
-      protectionUnavailable === undefined
-        ? getMainRuleset(repository)
-        : undefined;
-    const currentReview = reviewRulesOf(mainRuleset);
-    const review = resolveReviewRules(args, currentReview);
 
     printDiff("Repository settings", repositoryChanges);
     printDiff(
@@ -709,32 +703,23 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
         `\nRelease deploy key\n  No workflow reads ${RELEASE_KEY_SECRET}; not created.`,
       );
     }
-    if (protectionUnavailable === undefined) {
-      printDiff(
-        `Main protection: ${REPOSITORY_RULESET_NAME}`,
-        diffObject(
-          mainRuleset && describeMainRuleset(mainRuleset),
-          describeReviewRules(review),
-        ),
-      );
+    if (protection.kind === "unavailable") {
+      skip("Main protection", protection.reason);
+    } else {
+      const plan = planMainProtection(protection, review, {
+        requiredCheck: args.requiredCheck,
+        releaseKey,
+      });
+      printDiff(plan.title, plan.changes);
       console.log(
         `Required status check: ${args.requiredCheck} (${args.ciWorkflow})`,
       );
-      if (
-        review.adminBypass === "pull-request" ||
-        review.adminBypass === "never"
-      ) {
-        console.log(
-          "  Administrators cannot push to main, so release publish and release sync from a checkout will fail; publish with the release workflow, whose deploy key may still push.",
-        );
-      }
-      if (review.codeOwnerReview && !hasCodeOwners()) {
+      for (const note of plan.notes) console.log(`  ${note}`);
+      if (plan.codeOwnerReview && !hasCodeOwners()) {
         console.log(
           "  Code owner review is on, but the repository has no CODEOWNERS file in the root, .github/ or docs/, so it requires no one's review.",
         );
       }
-    } else {
-      skip("Main protection", protectionUnavailable);
     }
     if (shaPinningRequired) {
       console.warn(
@@ -804,13 +789,13 @@ export async function setupRepository(args: SetupArguments): Promise<void> {
     if (releaseKeyPlan && releaseKeyState) {
       applyReleaseKey(repository, releaseKeyPlan, releaseKeyState);
     }
-    if (protectionUnavailable === undefined) {
+    if (protection.kind !== "unavailable") {
       const integrationId = await runRequiredChecks(repository, args);
       applyMainProtection(repository, integrationId, {
         requiredCheck: args.requiredCheck,
         releaseKey,
         review,
-        current: mainRuleset,
+        protection,
       });
     }
     printNotApplied(skipped);

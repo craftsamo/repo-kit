@@ -12,6 +12,7 @@ import {
   buildRetentionSettings,
   buildSecurityAndAnalysis,
   DEFAULT_REVIEW_RULES,
+  describeBranchProtection,
   describeMainRuleset,
   describeReviewRules,
   diffObject,
@@ -19,6 +20,7 @@ import {
   normalizeSelectedActions,
   offersSecretScanning,
   parseArguments,
+  planMainProtection,
   planReleaseKey,
   PROVIDER_SECRETS,
   resolveReviewRules,
@@ -1002,6 +1004,185 @@ describe("review rules of main", () => {
       reviews({}, { ...strict, adminBypass: "always" }).enforce_admins,
       false,
     );
+  });
+});
+
+describe("the plan for main protection", () => {
+  const review = (requiredApprovals, adminBypass, codeOwnerReview = false) => ({
+    requiredApprovals,
+    codeOwnerReview,
+    adminBypass,
+  });
+  const change = (changes, key) => changes.find((entry) => entry.key === key);
+  const options = { requiredCheck: "Required checks", releaseKey: true };
+  const HELD =
+    "Administrators cannot push to main, so release publish and release sync from a checkout will fail;";
+  const PUBLISH_WITH_KEY =
+    "publish with the release workflow, whose deploy key may still push.";
+  const CLASSIC_KEY =
+    "classic branch protection has no bypass setup can give the release workflow's deploy key either.";
+
+  it("describes classic protection with the keys of a ruleset", () => {
+    assert.deepEqual(
+      describeBranchProtection(
+        buildBranchProtection(
+          {
+            required_pull_request_reviews: {
+              required_approving_review_count: 2,
+              require_code_owner_reviews: true,
+              require_last_push_approval: true,
+            },
+            enforce_admins: { enabled: true },
+          },
+          0,
+        ),
+      ),
+      {
+        required_approving_review_count: 2,
+        require_last_push_approval: true,
+        require_code_owner_review: true,
+        admin_bypass: "never",
+      },
+    );
+    assert.equal(
+      describeBranchProtection(buildBranchProtection({}, 0)).admin_bypass,
+      "always",
+    );
+  });
+
+  it("shows every value as new for a ruleset not yet created", () => {
+    const plan = planMainProtection(
+      { kind: "ruleset", ruleset: undefined },
+      review(1, "never", true),
+      options,
+    );
+
+    assert.equal(plan.title, "Main protection: Protect main");
+    assert.equal(plan.changes.length, 4);
+    assert.ok(plan.changes.every((entry) => entry.current === undefined));
+    assert.deepEqual(plan.notes, [`${HELD} ${PUBLISH_WITH_KEY}`]);
+    assert.equal(plan.codeOwnerReview, true);
+  });
+
+  it("points a ruleset without a release key to the workflow that reads it", () => {
+    const plan = planMainProtection(
+      { kind: "ruleset", ruleset: undefined },
+      review(0, "pull-request"),
+      { ...options, releaseKey: false },
+    );
+
+    assert.deepEqual(plan.notes, [
+      `${HELD} publish with the release workflow, whose deploy key setup creates once a workflow reads RELEASE_DEPLOY_KEY.`,
+    ]);
+  });
+
+  it("shows how an existing ruleset changes", () => {
+    const plan = planMainProtection(
+      {
+        kind: "ruleset",
+        ruleset: {
+          id: 7,
+          bypass_actors: [
+            {
+              actor_id: 5,
+              actor_type: "RepositoryRole",
+              bypass_mode: "always",
+            },
+          ],
+          rules: [
+            {
+              type: "pull_request",
+              parameters: { required_approving_review_count: 1 },
+            },
+          ],
+        },
+      },
+      review(2, "always"),
+      options,
+    );
+
+    assert.equal(
+      change(plan.changes, "required_approving_review_count").current,
+      1,
+    );
+    assert.equal(
+      change(plan.changes, "required_approving_review_count").desired,
+      2,
+    );
+    assert.equal(change(plan.changes, "admin_bypass"), undefined);
+    assert.deepEqual(plan.notes, []);
+    assert.equal(plan.codeOwnerReview, false);
+  });
+
+  it("shows the classic rules that will result, the stricter value staying", () => {
+    const plan = planMainProtection(
+      {
+        kind: "classic",
+        protection: {
+          required_pull_request_reviews: {
+            required_approving_review_count: 3,
+          },
+          enforce_admins: { enabled: true },
+        },
+      },
+      review(1, "always"),
+      options,
+    );
+
+    assert.match(plan.title, /classic branch protection/);
+    assert.equal(
+      change(plan.changes, "required_approving_review_count"),
+      undefined,
+    );
+    assert.equal(change(plan.changes, "admin_bypass"), undefined);
+    assert.deepEqual(plan.notes, [`${HELD} ${CLASSIC_KEY}`]);
+  });
+
+  it("shows every classic value as new where main has no protection", () => {
+    const plan = planMainProtection(
+      { kind: "classic", protection: undefined },
+      review(1, "always", true),
+      options,
+    );
+
+    assert.ok(plan.changes.every((entry) => entry.current === undefined));
+    assert.deepEqual(plan.notes, []);
+    assert.equal(plan.codeOwnerReview, true);
+  });
+
+  it("holds administrators under classic protection for a pull request bypass", () => {
+    const plan = planMainProtection(
+      { kind: "classic", protection: {} },
+      review(0, "pull-request"),
+      options,
+    );
+
+    assert.deepEqual(change(plan.changes, "admin_bypass"), {
+      key: "admin_bypass",
+      current: "always",
+      desired: "never",
+    });
+    assert.deepEqual(plan.notes, [
+      "Classic branch protection has no bypass through pull requests, so administrators are held to the rules.",
+      `${HELD} ${CLASSIC_KEY}`,
+    ]);
+  });
+
+  it("shows the pull request requirement as added to classic protection without it", () => {
+    const plan = planMainProtection(
+      { kind: "classic", protection: { enforce_admins: { enabled: true } } },
+      review(1, "always", true),
+      options,
+    );
+
+    for (const key of [
+      "required_approving_review_count",
+      "require_last_push_approval",
+      "require_code_owner_review",
+    ]) {
+      assert.equal(change(plan.changes, key).current, undefined);
+    }
+    assert.equal(change(plan.changes, "admin_bypass"), undefined);
   });
 });
 

@@ -317,7 +317,7 @@ const ADMIN_ROLE_ID = 5;
  * The most approvals `--required-approvals` asks for: classic branch
  * protection takes up to 6, rulesets up to 10.
  */
-const MAX_REQUIRED_APPROVALS = 6;
+export const MAX_REQUIRED_APPROVALS = 6;
 
 // The deploy key the release workflow pushes the version bump to
 // main with, and the repository secret that holds its private half.
@@ -544,6 +544,111 @@ export function describeMainRuleset(ruleset: RulesetState) {
     ...described,
     require_last_push_approval:
       pullRequestParameters(ruleset).require_last_push_approval === true,
+  };
+}
+
+/**
+ * How main can be protected. A ruleset with no value means the repository has
+ * no `Protect main` ruleset yet; classic protection with no value means main
+ * has none yet; `unavailable` holds the reason GitHub offers neither.
+ */
+export type MainProtection =
+  | { kind: "ruleset"; ruleset: RulesetState | undefined }
+  | { kind: "classic"; protection: BranchProtectionInput | undefined }
+  | { kind: "unavailable"; reason: string };
+
+/** The review rules of classic branch protection, as the plan prints them. */
+export function describeBranchProtection(protection: BranchProtectionOutput) {
+  return {
+    required_approving_review_count:
+      protection.required_pull_request_reviews.required_approving_review_count,
+    require_last_push_approval:
+      protection.required_pull_request_reviews.require_last_push_approval,
+    require_code_owner_review:
+      protection.required_pull_request_reviews.require_code_owner_reviews,
+    admin_bypass: protection.enforce_admins ? "never" : "always",
+  };
+}
+
+/**
+ * Main protection as setup will apply it: what the plan prints, and what its
+ * notes depend on. `notes` are the lines the plan prints under it, and
+ * `codeOwnerReview`: code owners must approve.
+ */
+export interface MainProtectionPlan {
+  title: string;
+  changes: ObjectDiff[];
+  notes: string[];
+  codeOwnerReview: boolean;
+}
+
+const ADMINS_HELD_NOTE =
+  "Administrators cannot push to main, so release publish and release sync from a checkout will fail;";
+
+/** Plan main protection from what GitHub holds and the review rules chosen. */
+export function planMainProtection(
+  protection: Exclude<MainProtection, { kind: "unavailable" }>,
+  review: ReviewRules,
+  { requiredCheck, releaseKey }: { requiredCheck: string; releaseKey: boolean },
+): MainProtectionPlan {
+  if (protection.kind === "ruleset") {
+    const adminsHeld =
+      review.adminBypass === "pull-request" || review.adminBypass === "never";
+    return {
+      title: `Main protection: ${REPOSITORY_RULESET_NAME}`,
+      changes: diffObject(
+        protection.ruleset && describeMainRuleset(protection.ruleset),
+        describeReviewRules(review),
+      ),
+      notes: adminsHeld
+        ? [
+            releaseKey
+              ? `${ADMINS_HELD_NOTE} publish with the release workflow, whose deploy key may still push.`
+              : `${ADMINS_HELD_NOTE} publish with the release workflow, whose deploy key setup creates once a workflow reads ${RELEASE_KEY_SECRET}.`,
+          ]
+        : [],
+      codeOwnerReview: review.codeOwnerReview,
+    };
+  }
+  const effective = buildBranchProtection(
+    protection.protection ?? {},
+    0,
+    requiredCheck,
+    review,
+  );
+  const current = protection.protection;
+  const reviews = current?.required_pull_request_reviews;
+  const described = current
+    ? describeBranchProtection(buildBranchProtection(current, 0, requiredCheck))
+    : undefined;
+  const notes: string[] = [];
+  if (review.adminBypass === "pull-request") {
+    notes.push(
+      "Classic branch protection has no bypass through pull requests, so administrators are held to the rules.",
+    );
+  }
+  if (effective.enforce_admins) {
+    notes.push(
+      `${ADMINS_HELD_NOTE} classic branch protection has no bypass setup can give the release workflow's deploy key either.`,
+    );
+  }
+  return {
+    title:
+      "Main protection: classic branch protection (rulesets are unavailable)",
+    changes: diffObject(
+      described && !reviews
+        ? {
+            ...described,
+            required_approving_review_count: undefined,
+            require_last_push_approval: undefined,
+            require_code_owner_review: undefined,
+          }
+        : described,
+      describeBranchProtection(effective),
+    ),
+    notes,
+    codeOwnerReview:
+      effective.required_pull_request_reviews.require_code_owner_reviews,
   };
 }
 
