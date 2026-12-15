@@ -53,6 +53,8 @@ and the repository needs a `main` branch.
   rules, so `release publish` can push the version bump from a checkout
 - When a workflow reads `secrets.RELEASE_DEPLOY_KEY`: a writable deploy key
   with that secret, which may bypass the ruleset to push the version bump
+- With options: who may open pull requests and issues, and how many pull
+  requests each person without write access may keep open
 - Optionally: description, homepage, topics, and the `/oc` model variables
 
 What GitHub offers depends on the repository's visibility and its owner's
@@ -64,25 +66,28 @@ protection and the CI run that finds its required check; secret scanning on a
 private repository needs GitHub Secret Protection. Setup never changes the
 plan, billing or visibility.
 
-| Option                          | Default             |                                                                                |
-| ------------------------------- | ------------------- | ------------------------------------------------------------------------------ |
-| `--required-check <name>`       | `Required checks`   | The job every pull request into `main` must pass                               |
-| `--ci-workflow <file>`          | `tests.yml`         | The workflow that runs it; setup runs it once to find it                       |
-| `--required-approvals <n>`      | kept, else `0`      | Approving reviews a pull request into `main` needs, 0 to 6                     |
-| `--code-owner-review <on\|off>` | kept, else `off`    | Whether code owners must approve the files they own                            |
-| `--admin-bypass <mode>`         | kept, else `always` | How far administrators get past the rules: `always`, `pull-request` or `never` |
-| `--repo <owner/name>`           | the `gh` remote     | The repository to set up                                                       |
-| `--defaults`                    |                     | Skip the optional questions                                                    |
-| `--dry-run`                     |                     | Show the changes without applying them                                         |
-| `--yes`                         |                     | Apply without asking                                                           |
+| Option                                 | Default             |                                                                                |
+| -------------------------------------- | ------------------- | ------------------------------------------------------------------------------ |
+| `--required-check <name>`              | `Required checks`   | The job every pull request into `main` must pass                               |
+| `--ci-workflow <file>`                 | `tests.yml`         | The workflow that runs it; setup runs it once to find it                       |
+| `--required-approvals <n>`             | kept, else `0`      | Approving reviews a pull request into `main` needs, 0 to 6                     |
+| `--code-owner-review <on\|off>`        | kept, else `off`    | Whether code owners must approve the files they own                            |
+| `--admin-bypass <mode>`                | kept, else `always` | How far administrators get past the rules: `always`, `pull-request` or `never` |
+| `--pull-requests <all\|collaborators>` | kept                | Who may open pull requests                                                     |
+| `--issues <all\|collaborators\|off>`   | kept                | Who may open issues, or no issues                                              |
+| `--max-open-pull-requests <n\|off>`    | kept                | Pull requests each person without write access may keep open, 1 to 1000        |
+| `--repo <owner/name>`                  | the `gh` remote     | The repository to set up                                                       |
+| `--defaults`                           |                     | Skip the optional questions                                                    |
+| `--dry-run`                            |                     | Show the changes without applying them                                         |
+| `--yes`                                |                     | Apply without asking                                                           |
 
 The defaults suit a repository with one maintainer, since GitHub never lets
 authors approve their own pull requests. A repository that several people
-maintain can ask for reviews with the last three options. Each one left out
-keeps what the `Protect main` ruleset already has, changes made on GitHub
-included, so a later run does not undo them; so do the pull request settings
-setup does not choose, such as dismissing stale approvals or required team
-reviewers.
+maintain can ask for reviews with `--required-approvals`, `--code-owner-review`
+and `--admin-bypass`. Each one left out keeps what the `Protect main` ruleset
+already has, changes made on GitHub included, so a later run does not undo
+them; so do the pull request settings setup does not choose, such as
+dismissing stale approvals or required team reviewers.
 
 - With one or more required approvals, the last push must also be approved by
   someone other than whoever pushed it.
@@ -100,6 +105,23 @@ reviewers.
 Classic branch protection keeps the stricter of its current settings and the
 options, and holds administrators to the rules for `pull-request` as for
 `never`, since it has no bypass through pull requests.
+
+`--pull-requests` and `--issues` choose who may open pull requests and issues,
+and `--max-open-pull-requests` how many pull requests each person without write
+access may keep open. Each one left out keeps what GitHub has, so a run does not
+turn Issues back on.
+
+- `collaborators` lets only collaborators open them: people with write access,
+  and for issues on an organization's repository, also those with triage
+  access. `--issues off` turns Issues off; GitHub keeps who may open them for
+  when they are turned on again.
+- Only public repositories have the cap, so elsewhere setup skips it. Whether
+  drafts count, and who bypasses the cap, stay as set on GitHub. On an
+  organization's repository, the cap setup sets is the repository's own, which
+  overrides the organization's, and GitHub documents no way to return to it.
+- Neither limit stops `/oc build` or Dependabot: their pull requests still
+  open, and they do not count against the cap. With Issues off, `/oc` runs only
+  on pull requests.
 
 ### `setup community`
 
